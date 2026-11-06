@@ -35,3 +35,4 @@ remains in a separate checkout; its live validation is not covered by this offli
 
 - [Variables and rendering limits](variables.md): echo dependencies and escaping.
 - [Generated reliability tests](testing/generated-suite.md): campaigns and reproduced fixes.
+- [Keyboard and input tests](testing/keyboard-input.md): layouts, modifiers, devices, and IME notes.

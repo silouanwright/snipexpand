@@ -63,6 +63,31 @@ class SuiteTests(unittest.TestCase):
             suite.run(None)
             campaign.assert_called_once_with(None, fixture='undo')
 
+    def test_input_campaign_is_focused_and_not_part_of_full(self):
+        with patch.dict(suite.os.environ, {'SNIPEXPAND_VM_CAMPAIGN': 'input'}), \
+             patch.object(suite, 'input_campaign') as focused, \
+             patch.object(suite, 'campaign') as campaign, patch.object(suite, 'core') as core:
+            suite.run(None)
+            focused.assert_called_once_with(None)
+            campaign.assert_not_called()
+            core.assert_not_called()
+        with tempfile.TemporaryDirectory() as directory:
+            h = SimpleNamespace(out=Path(directory), checks=[], logged=lambda *a, **k: None)
+            with patch.dict(suite.os.environ, {}, clear=True), \
+                 patch.object(suite, 'input_campaign') as focused, \
+                 patch.object(suite, 'campaign'), patch.object(suite, 'core'):
+                suite.run(h)
+                focused.assert_not_called()
+
+    def test_input_campaign_records_one_check_and_fails_on_bad_cases(self):
+        reply = b'{"application":"input","passed":false,"cases":[{"name":"x","status":"fail"}]}'
+        with tempfile.TemporaryDirectory() as directory:
+            h = SimpleNamespace(out=Path(directory), checks=[], logged=lambda *a, **k: reply)
+            with self.assertRaises(RuntimeError):
+                suite.input_campaign(h)
+            self.assertEqual([c['name'] for c in h.checks], ['input'])
+            self.assertTrue((h.out / 'input-result.json').exists())
+
     def test_campaign_repeats_are_bounded(self):
         for value in ('0', '11', 'bad'):
             with patch.dict(suite.os.environ, {'SNIPEXPAND_VM_CAMPAIGN_REPEATS': value}):

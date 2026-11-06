@@ -14,7 +14,9 @@ All keyboard, clipboard, focus, service, and installation operations belong to
 the guarded guest. There is no host desktop fallback. A root-owned marker,
 QEMU/KVM detection, pinned SSH host keys, and application focus guards protect
 the input path. These tests do not cover physical keyboards, GPU hardware,
-suspend/hotplug, non-US layouts, or the full IME matrix.
+or the full IME matrix. Layouts, modifiers, dead keys, repeat, and hotplug are
+in the separate input campaign; see
+[keyboard and input tests](../../docs/testing/keyboard-input.md).
 
 ## Existing local installation
 

@@ -1,0 +1,78 @@
+# Keyboard and input tests
+
+SnipExpand reads raw evdev keys and decodes them through the XKB keymap it gets
+from the Wayland seat. These tests check that decoding against real layouts,
+modifiers, and devices. Two layers cover it:
+
+- **Unit tests** in `src/injector_layouts.rs` compare the decoder with an
+  `xkb::State` reference on 18 layouts. They run with `cargo test --locked`.
+- **The VM input campaign** types raw keycodes into Firefox in the disposable
+  Omarchy guest and compares the field text with the expected result.
+
+## Running
+
+```sh
+SNIPEXPAND_VM_CAMPAIGN=input python3 tests/vm/run.py
+```
+
+The campaign is separate from the release gate and is not part of `full`. Its
+result is in `input-result.json` in the run's artifact folder. It passes when
+every case either passes or fails in the way its follow-up issue describes. A
+known failure that starts passing fails the campaign, so the `known` marker gets
+removed when the bug is fixed.
+
+Run selected cases with a comma-separated list, for example the optional
+suspend case:
+
+```sh
+SNIPEXPAND_VM_CAMPAIGN=input SNIPEXPAND_VM_INPUT_ONLY=suspend-resume python3 tests/vm/run.py
+```
+
+All typing goes through uinput devices inside the guest (`examples/e2e_type.rs
+--keys`). Nothing touches the host desktop.
+
+## Results (2026-11-05, desktop-20261023-v1 image)
+
+| Area | Cases | Result |
+| --- | --- | --- |
+| Non-US layouts | `de` letters and AltGr `@`, `fr` accent, `ru`, `us(dvorak)` | Pass |
+| Held modifiers | Shift held across a trigger, Ctrl shortcut cancels | Pass |
+| Shift+Space and Caps Lock | Shift+Space ends a trigger, Caps Lock letters, Caps remapped to Backspace | Fail: SNIPEXPAND-39 |
+| Second layout group | `us,ru` after a group switch | Fail: SNIPEXPAND-40 |
+| Dead keys and Compose | `us(intl)` dead acute, Compose `' e` | Fail: SNIPEXPAND-41 |
+| Key repeat | Held key before a trigger passes; held key inside a trigger fires falsely | Fail: SNIPEXPAND-42 |
+| Layout change at runtime | `us` to `de` while the daemon runs | Fail: SNIPEXPAND-43 |
+| Fast typing | Ten triggers at 5 ms per key | Fail: SNIPEXPAND-44 |
+| Multiple keyboards and hotplug | Shift on a second keyboard; unplug with Shift held | Pass |
+| Suspend and resume | `rtcwake -m freeze` | Not run: the guest never woke |
+
+The unit tests found the same Shift+Space, AltGr fallback, and remapped-key
+problems as the VM (SNIPEXPAND-39). They also confirm that only the first
+layout group is decoded (SNIPEXPAND-40).
+
+### Stale keymap at startup
+
+Hyprland sends a seat's keymap from the last keyboard that was used. After a
+layout change, the daemon can start with the old keymap until a key on the
+new layout is pressed. The campaign taps Shift before starting the daemon to
+work around this. SNIPEXPAND-43 tracks the fix; when it lands, remove the tap.
+
+### Suspend
+
+On the desktop-20261023-v1 image, `rtcwake -m freeze` never woke the guest and
+SSH stopped responding. The `suspend-resume` case is therefore optional and runs
+only when named. It needs an image with working s2idle or S3 wakeup.
+
+## IME and Fcitx5
+
+The guest runs Fcitx5 5.1.23 with `QT_IM_MODULE=fcitx` and
+`XMODIFIERS=@im=fcitx`, and no active input method (keyboard mode). In that
+mode Fcitx5 passes keys through, and every layout result above matched plain
+XKB.
+
+SnipExpand decodes physical keys, not the text an input method commits. With an
+active composing input method (Pinyin, Anthy, Hangul), a trigger matches the
+keys that were pressed, not the committed text. A trigger written in CJK text
+cannot match, and an ASCII trigger can expand while the IME is still composing.
+This follows from the design and was not run: it needs a guest image with
+those input methods installed.

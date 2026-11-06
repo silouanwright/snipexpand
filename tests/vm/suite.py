@@ -1,12 +1,13 @@
 """SnipExpand's checks; Oligarchy supplies VM lifecycle and real guest input."""
 import json
 import os
+import shlex
 import time
 
 BUILD = [['cargo', 'build', '--locked', '--release', '--bin', 'snipexpand'],
          ['cargo', 'build', '--locked', '--example', 'e2e_type']]
 PAYLOAD = ['target/release/snipexpand', 'target/debug/examples/e2e_type',
-           'tests/compatibility', 'contrib/71-snipexpand-keyboard.rules', 'tests/vm/guest-campaign.py', 'tests/vm/guest-packages.py']
+           'tests/compatibility', 'contrib/71-snipexpand-keyboard.rules', 'tests/vm/guest-campaign.py', 'tests/vm/guest-input.py', 'tests/vm/guest-packages.py']
 
 
 def application_result(output):
@@ -62,10 +63,34 @@ def campaign(h, fixture='compatibility'):
         raise RuntimeError('Firefox/Zed campaign has failed or unavailable cases; see per-app evidence')
 
 
+def input_campaign(h):
+    """Layouts, modifiers, dead keys, repeat, hotplug, and resume; not a release check."""
+    h.logged('packages', 'python3 ~/snipexpand/tests/vm/guest-packages.py', timeout=780)
+    h.logged('install', 'python3 ~/guest-setup.py')
+    try:
+        # SSH does not forward the environment; pass a case selection explicitly.
+        only = ''.join(' --only ' + shlex.quote(name) for name in
+                       os.environ.get('SNIPEXPAND_VM_INPUT_ONLY', '').split(',') if name)
+        output = h.logged('input', 'python3 ~/snipexpand/tests/vm/guest-input.py' + only, timeout=900)
+        result = application_result(output.decode())
+    except Exception as error:
+        try:
+            result = application_result((h.out / 'input.log').read_text())
+        except (OSError, ValueError, IndexError):
+            result = {'passed': False, 'error': str(error)}
+    (h.out / 'input-result.json').write_text(json.dumps(result, indent=2, ensure_ascii=False) + '\n')
+    h.checks.append({'name': 'input', **result})
+    (h.out / 'checks.json').write_text(json.dumps(h.checks, indent=2, ensure_ascii=False) + '\n')
+    if not result['passed']:
+        raise RuntimeError('Keyboard input campaign has failed or unexpectedly passing cases; see input-result.json')
+
+
 def run(h):
     selection = os.environ.get('SNIPEXPAND_VM_CAMPAIGN', 'full')
-    if selection not in ('full', 'core', 'firefox-zed', 'undo-stress'):
+    if selection not in ('full', 'core', 'firefox-zed', 'undo-stress', 'input'):
         raise ValueError('Unknown SNIPEXPAND_VM_CAMPAIGN: ' + selection)
+    if selection == 'input':
+        return input_campaign(h)
     if selection == 'undo-stress':
         return campaign(h, fixture='undo')
     if selection == 'firefox-zed':

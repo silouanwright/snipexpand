@@ -123,7 +123,8 @@ the default `fcitx_sensitive_hint: allow` policy permits expansion there. Set
 the option to `suppress` globally or in an application profile for stricter
 behavior. SnipExpand's app-level detector still cannot infer a browser field
 type, and the daemon still observes global key events. IME/Fcitx5-transformed
-text can differ from the raw keys observed by SnipExpand.
+text can differ from the raw keys observed by SnipExpand. See
+[keyboard and input tests](testing/keyboard-input.md) for tested layouts and known gaps.
 
 Wayland permits only one input-method object per seat. SnipExpand therefore
 never registers input-method-v2 in `auto`, `keymap`, `fcitx5`, or `compose`

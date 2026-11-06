@@ -1890,3 +1890,7 @@ mod tests {
         assert_eq!(cursor_move("****", 2), CursorMove::Left(2));
     }
 }
+
+#[cfg(test)]
+#[path = "injector_layouts.rs"]
+mod layout_tests;

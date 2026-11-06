@@ -402,6 +402,110 @@ fn run_multiline_probe() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn create_named_device(name: &str) -> anyhow::Result<VirtualDevice> {
+    let mut keys = AttributeSet::<KeyCode>::new();
+    for code in 1u16..=248 {
+        keys.insert(KeyCode::new(code));
+    }
+    Ok(VirtualDevice::builder()?
+        .name(name)
+        .with_keys(&keys)?
+        .build()?)
+}
+
+/// Replays raw evdev keycodes, independent of the active XKB layout.
+///
+/// Tokens: `N` taps keycode N, `+N`/`-N` press/release, `hN:MS` holds N for MS
+/// milliseconds with physical-keyboard repeat events, `wMS` waits, `tMS` sets the
+/// transition delay, `dI` selects keyboard 0 or 1, and `x1` unplugs keyboard 1.
+fn run_key_script(script: &str) -> anyhow::Result<()> {
+    let mut devices = vec![Some(create_named_device("snipexpand e2e source")?)];
+    if script.split_whitespace().any(|token| token == "d1") {
+        devices.push(Some(create_named_device("snipexpand e2e second source")?));
+    }
+    std::thread::sleep(Duration::from_millis(1500));
+    let mut delay = event_delay();
+    let mut current = 0;
+    for token in script.split_whitespace() {
+        let split = token
+            .find(|c: char| c.is_ascii_digit())
+            .unwrap_or(token.len());
+        let (kind, rest) = token.split_at(split);
+        match kind {
+            "w" => std::thread::sleep(Duration::from_millis(rest.parse()?)),
+            "t" => delay = Duration::from_millis(rest.parse()?),
+            "d" => {
+                current = rest.parse()?;
+                anyhow::ensure!(
+                    devices.get(current).is_some_and(Option::is_some),
+                    "no keyboard {current}"
+                );
+            }
+            "x" => {
+                let index: usize = rest.parse()?;
+                anyhow::ensure!(
+                    index > 0 && index < devices.len(),
+                    "cannot unplug keyboard {index}"
+                );
+                devices[index] = None;
+            }
+            _ => {
+                let device = devices[current]
+                    .as_mut()
+                    .ok_or_else(|| anyhow::anyhow!("keyboard {current} is unplugged"))?;
+                match kind {
+                    "" => emit_key_with_delay(device, rest.parse()?, delay)?,
+                    "+" => {
+                        emit_state_with_delay(device, rest.parse()?, 1, Duration::ZERO)?;
+                        device.emit(&[InputEvent::new(EventType::SYNCHRONIZATION.0, 0, 0)])?;
+                        std::thread::sleep(delay);
+                    }
+                    "-" => {
+                        emit_state_with_delay(device, rest.parse()?, 0, Duration::ZERO)?;
+                        device.emit(&[InputEvent::new(EventType::SYNCHRONIZATION.0, 0, 0)])?;
+                        std::thread::sleep(delay);
+                    }
+                    "h" => {
+                        let (code, millis) = rest
+                            .split_once(':')
+                            .ok_or_else(|| anyhow::anyhow!("hold needs CODE:MS"))?;
+                        let code: u16 = code.parse()?;
+                        let hold = Duration::from_millis(millis.parse()?);
+                        let start = std::time::Instant::now();
+                        let sync = InputEvent::new(EventType::SYNCHRONIZATION.0, 0, 0);
+                        device.emit(&[InputEvent::new(EventType::KEY.0, code, 1), sync])?;
+                        std::thread::sleep(Duration::from_millis(600).min(hold));
+                        // A physical keyboard reports autorepeat as value 2 while held.
+                        while start.elapsed() < hold {
+                            device.emit(&[InputEvent::new(EventType::KEY.0, code, 2), sync])?;
+                            std::thread::sleep(Duration::from_millis(33));
+                        }
+                        device.emit(&[InputEvent::new(EventType::KEY.0, code, 0), sync])?;
+                        std::thread::sleep(delay);
+                    }
+                    _ => anyhow::bail!("unknown key script token {token:?}"),
+                }
+            }
+        }
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    Ok(())
+}
+
+/// Copies the focused field, then clears it, using US-layout shortcut keycodes.
+fn run_copy_clear() -> anyhow::Result<()> {
+    let mut device = create_device()?;
+    std::thread::sleep(Duration::from_millis(1500));
+    emit_state_with_delay(&mut device, 29, 1, event_delay())?;
+    emit_key(&mut device, 30)?; // Ctrl+A
+    emit_key(&mut device, 46)?; // Ctrl+C
+    emit_state_with_delay(&mut device, 29, 0, event_delay())?;
+    std::thread::sleep(Duration::from_millis(300));
+    emit_key(&mut device, 14)?; // Backspace clears the selection.
+    std::thread::sleep(Duration::from_millis(300));
+    Ok(())
+}
+
 fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1);
     let trigger = args.next().unwrap_or_else(|| ";snipexpand".to_string());
@@ -413,6 +517,15 @@ fn main() -> anyhow::Result<()> {
             .next()
             .ok_or_else(|| anyhow::anyhow!("missing probe trigger"))?;
         return run_probe_copy(&probe);
+    }
+    if trigger == "--keys" {
+        let script = args
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("missing key script"))?;
+        return run_key_script(&script);
+    }
+    if trigger == "--copy-clear" {
+        return run_copy_clear();
     }
     if trigger == "--undo-stress-copy" {
         return run_undo_stress();
