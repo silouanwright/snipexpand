@@ -40,7 +40,7 @@ All typing goes through uinput devices inside the guest (`examples/e2e_type.rs
 | Shift+Space and Caps Lock | Shift+Space ends a trigger, Caps Lock letters, Caps remapped to Backspace | Pass (fixed in SNIPEXPAND-39) |
 | Second layout group | `us,ru` after a group switch | Pass (fixed in SNIPEXPAND-40) |
 | Dead keys and Compose | `us(intl)` dead acute, Compose `' e` | Fail: SNIPEXPAND-41 |
-| Key repeat | Held key before a trigger passes; held key inside a trigger fires falsely | Fail: SNIPEXPAND-42 |
+| Key repeat | Held key before a trigger, held key inside or at the end of a trigger | Pass (fixed in SNIPEXPAND-42) |
 | Layout change at runtime | `us` to `de` while the daemon runs | Fail: SNIPEXPAND-43 |
 | Fast typing | Ten triggers at 5 ms per key | Fail: SNIPEXPAND-44 |
 | Multiple keyboards and hotplug | Shift on a second keyboard; unplug with Shift held | Pass |
@@ -50,6 +50,15 @@ The decoder feeds every key press and release from all keyboards into one XKB
 state, so Caps Lock, level fallback (Shift+Space), group switches, and keys a
 layout remaps to BackSpace, Return or Tab behave as they do in a client. The
 unit tests cover the same cases as the VM.
+
+### Key repeat
+
+Wayland clients repeat a held key themselves, using the compositor's
+`repeat_info` delay and rate, so the kernel's repeat events do not say how many
+characters reached the screen. When a text key is held past that delay, the
+daemon restarts its buffer from one copy of the held character and drops a
+pending expansion. A trigger therefore cannot fire on text that repeat has
+changed, and the next word still starts after a non-boundary character.
 
 ### Stale keymap at startup
 

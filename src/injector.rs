@@ -44,7 +44,12 @@ pub struct KeymapLookup {
 struct KeymapData {
     lookup: KeymapLookup,
     text: String,
+    /// `wl_keyboard.repeat_info` as (rate per second, delay in ms).
+    repeat: Option<(i32, i32)>,
 }
+
+/// Wayland's documented default, used when the compositor sends no repeat info.
+const DEFAULT_REPEAT_DELAY_MS: u64 = 600;
 
 impl KeymapLookup {
     /// Build from an XKB keymap string received from the compositor.
@@ -73,6 +78,7 @@ impl KeymapLookup {
             KeymapData {
                 lookup: Self::build_from_xkb(&keymap),
                 text: keymap.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1),
+                repeat: None,
             }
         } else {
             tracing::error!("Failed to load default system keymap");
@@ -81,6 +87,7 @@ impl KeymapLookup {
                     table: HashMap::new(),
                 },
                 text: String::new(),
+                repeat: None,
             }
         }
     }
@@ -112,6 +119,14 @@ impl KeymapLookup {
 
     pub fn lookup(&self, ch: char) -> Option<&KeyInfo> {
         self.table.get(&ch)
+    }
+}
+
+fn repeat_delay(repeat: Option<(i32, i32)>) -> Option<std::time::Duration> {
+    match repeat {
+        Some((rate, _)) if rate <= 0 => None,
+        Some((_, delay)) => Some(std::time::Duration::from_millis(delay.max(0) as u64)),
+        None => Some(std::time::Duration::from_millis(DEFAULT_REPEAT_DELAY_MS)),
     }
 }
 
@@ -159,6 +174,7 @@ pub struct Injector {
     tx: mpsc::SyncSender<InjectionCmd>,
     keymap: KeymapLookup,
     keymap_text: String,
+    repeat_delay: Option<std::time::Duration>,
     delay_ms: Arc<AtomicU64>,
     settle_ms: AtomicU64,
     compose_delay_ms: AtomicU64,
@@ -262,12 +278,18 @@ impl Injector {
             tx: cmd_tx,
             keymap: keymap.lookup,
             keymap_text: keymap.text,
+            repeat_delay: repeat_delay(keymap.repeat),
             delay_ms: injection_delay_ms,
             settle_ms: AtomicU64::new(settle_ms),
             compose_delay_ms: AtomicU64::new(compose_timing.delay_ms),
             compose_settle_ms: AtomicU64::new(compose_timing.settle_ms),
             backend: active_backend,
         })
+    }
+
+    /// How long a key is held before clients repeat it; `None` when repeat is off.
+    pub fn repeat_delay(&self) -> Option<std::time::Duration> {
+        self.repeat_delay
     }
 
     /// The seat keymap received at startup, as XKB text.
@@ -1477,8 +1499,8 @@ fn injection_thread(
 
 struct WaylandKeymapState {
     seat: Option<wl_seat::WlSeat>,
-    keymap_tx: Option<mpsc::Sender<KeymapData>>,
-    keymap_sent: bool,
+    keymap: Option<KeymapData>,
+    repeat: Option<(i32, i32)>,
 }
 
 fn read_wayland_keymap(fd: std::os::fd::OwnedFd, size: u32) -> Result<String> {
@@ -1505,8 +1527,8 @@ fn wayland_keymap_thread(keymap_tx: mpsc::Sender<KeymapData>) -> Result<()> {
 
     let mut state = WaylandKeymapState {
         seat: None,
-        keymap_tx: Some(keymap_tx),
-        keymap_sent: false,
+        keymap: None,
+        repeat: None,
     };
 
     display.get_registry(&qh, ());
@@ -1522,15 +1544,17 @@ fn wayland_keymap_thread(keymap_tx: mpsc::Sender<KeymapData>) -> Result<()> {
     for _ in 0..3 {
         seat.get_keyboard(&qh, ());
         event_queue.roundtrip(&mut state)?;
-        if state.keymap_sent {
+        if state.keymap.is_some() {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(25));
     }
 
-    if !state.keymap_sent {
+    let Some(mut keymap) = state.keymap.take() else {
         anyhow::bail!("Compositor did not send a keyboard keymap");
-    }
+    };
+    keymap.repeat = state.repeat;
+    let _ = keymap_tx.send(keymap);
     Ok(())
 }
 
@@ -1546,13 +1570,14 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WaylandKeymapState {
         let wl_registry::Event::Global {
             name,
             interface,
-            version: _,
+            version,
         } = event
         else {
             return;
         };
         if interface == "wl_seat" {
-            let seat: wl_seat::WlSeat = registry.bind(name, 1, qh, ());
+            // Version 4 adds wl_keyboard.repeat_info.
+            let seat: wl_seat::WlSeat = registry.bind(name, version.min(4), qh, ());
             state.seat = Some(seat);
         }
     }
@@ -1579,8 +1604,12 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandKeymapState {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if let wl_keyboard::Event::RepeatInfo { rate, delay } = event {
+            state.repeat = Some((rate, delay));
+            return;
+        }
         if let wl_keyboard::Event::Keymap { format, fd, size } = event {
-            if state.keymap_sent {
+            if state.keymap.is_some() {
                 return;
             }
             if format != WEnum::Value(wl_keyboard::KeymapFormat::XkbV1) {
@@ -1597,6 +1626,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandKeymapState {
             let data = KeymapData {
                 lookup: KeymapLookup::build(&keymap_str),
                 text: keymap_str,
+                repeat: None,
             };
             if data.lookup.table.is_empty() {
                 tracing::warn!(
@@ -1605,10 +1635,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandKeymapState {
                 );
                 return;
             }
-            if let Some(tx) = state.keymap_tx.take() {
-                let _ = tx.send(data);
-            }
-            state.keymap_sent = true;
+            state.keymap = Some(data);
         }
     }
 }

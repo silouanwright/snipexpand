@@ -10,7 +10,8 @@ use crate::expander::Expander;
 use crate::fcitx5::DirectCommitResult;
 use crate::injector::{ComposeTiming, Injector, InjectorOptions};
 use crate::ipc::{IpcCmd, IpcServer};
-use crate::keyboard::{KeyboardEvent, KeyboardStream};
+use crate::keyboard::{KeyEvent, KeyboardEvent, KeyboardStream};
+use std::time::{Duration, Instant};
 
 // evdev KEY codes (Linux input-event-codes.h)
 const MODIFIER_KEYS: &[u16] = &[
@@ -56,9 +57,20 @@ struct PendingExpansion {
     expansion: crate::expander::Expansion,
 }
 
+/// A key that types text and is still held, so the client may repeat it.
+struct HeldKey {
+    device: std::path::PathBuf,
+    code: u16,
+    text: char,
+    since: Instant,
+}
+
 #[derive(Default)]
 struct InputState {
     held_modifiers: HashSet<(std::path::PathBuf, u16)>,
+    held_key: Option<HeldKey>,
+    /// The compositor's repeat delay, or `None` when key repeat is off.
+    repeat_delay: Option<Duration>,
     undo: Option<Undo>,
     pending_undo: Option<Undo>,
     pending_expansion: Option<PendingExpansion>,
@@ -96,7 +108,56 @@ impl InputState {
             .any(|(_, code)| SHORTCUT_MODIFIERS.contains(code))
     }
 
+    /// Wayland clients repeat a held key themselves after the compositor's
+    /// repeat delay, so the screen can hold more copies than there were key
+    /// presses. Returns the held character once a hold outlasts that delay,
+    /// judged when the key is released or repeats, or another key is pressed.
+    fn repeated_text(&mut self, ev: &KeyEvent, decoded: Decoded, now: Instant) -> Option<char> {
+        if decoded == Decoded::Modifier {
+            return None;
+        }
+        let mut repeated = None;
+        if let Some(held) = &self.held_key {
+            let same = held.device == ev.device && held.code == ev.code;
+            if ev.value == 1 || same {
+                let outlasted = self
+                    .repeat_delay
+                    .is_some_and(|delay| now.duration_since(held.since) >= delay);
+                if outlasted {
+                    repeated = Some(held.text);
+                }
+                if ev.value != 2 || outlasted {
+                    self.held_key = None;
+                }
+            }
+        }
+        if ev.value == 1 {
+            let text = match decoded {
+                Decoded::Text(ch) => Some(ch),
+                Decoded::Enter => Some('\n'),
+                Decoded::Tab => Some('\t'),
+                _ => None,
+            };
+            if let Some(text) = text {
+                self.held_key = Some(HeldKey {
+                    device: ev.device.clone(),
+                    code: ev.code,
+                    text,
+                    since: now,
+                });
+            }
+        }
+        repeated
+    }
+
     fn disconnect_device(&mut self, device: &std::path::Path) {
+        if self
+            .held_key
+            .as_ref()
+            .is_some_and(|held| held.device == device)
+        {
+            self.held_key = None;
+        }
         self.held_modifiers
             .retain(|(held_device, _)| held_device != device);
     }
@@ -208,7 +269,10 @@ pub async fn run(config: Config) -> Result<()> {
     let _watch_tx = watch_tx;
 
     // Track physical modifier state for XKB-based input character decoding.
-    let mut input = InputState::default();
+    let mut input = InputState {
+        repeat_delay: injector.repeat_delay(),
+        ..InputState::default()
+    };
     let mut enabled = true;
 
     tracing::info!("SnipExpand daemon ready");
@@ -233,6 +297,9 @@ pub async fn run(config: Config) -> Result<()> {
                             continue;
                         }
                         refresh_app_profile(&config, &mut expander, &injector, &mut input);
+                        if let Some(text) = input.repeated_text(&ev, decoded, Instant::now()) {
+                            restart_after_repeat(&mut expander, &mut input, text);
+                        }
                         match ev.code {
                             _ if ev.value == 0 && decoded == Decoded::Backspace => {
                                 if let Some(previous) = input.pending_undo.take() {
@@ -248,7 +315,6 @@ pub async fn run(config: Config) -> Result<()> {
                                 complete_pending_expansion(&injector, &config, &mut input, ev.code);
                             }
                             _ if ev.value == 1 => {
-                                // Key press only. Repeat events flood the buffer.
                                 handle_key_event(&ev, decoded, &mut expander, &mut input);
                             }
                             _ => {}
@@ -436,6 +502,18 @@ fn handle_key_event(
         );
         queue_expansion(input, ev.code, expansion);
     }
+}
+
+/// The buffer no longer matches the screen after a client-side repeat. Start
+/// again from one copy of the repeated character, so whatever follows is not
+/// mistaken for the start of a word.
+fn restart_after_repeat(expander: &mut Expander, input: &mut InputState, text: char) {
+    tracing::debug!(
+        "Held key {:?} repeated on screen; restarting the buffer",
+        text
+    );
+    cancel_input_context(expander, input);
+    let _ = expander.push_char(text);
 }
 
 fn cancel_input_context(expander: &mut Expander, input: &mut InputState) {
@@ -1270,6 +1348,75 @@ mod tests {
         input.update_modifier(std::path::Path::new("/dev/input/event1"), 100, 1);
         assert!(input.altgr_held());
         assert!(!input.shortcut_held());
+    }
+
+    fn key(code: u16, value: i32) -> KeyEvent {
+        KeyEvent {
+            device: std::path::PathBuf::from("/dev/input/event1"),
+            code,
+            value,
+        }
+    }
+
+    fn repeating_input() -> InputState {
+        InputState {
+            repeat_delay: Some(Duration::from_millis(600)),
+            ..InputState::default()
+        }
+    }
+
+    #[test]
+    fn a_hold_longer_than_the_repeat_delay_reports_the_repeated_text() {
+        let mut input = repeating_input();
+        let start = Instant::now();
+        let b = Decoded::Text('b');
+        let at = |ms| start + Duration::from_millis(ms);
+        assert_eq!(input.repeated_text(&key(48, 1), b, start), None);
+        assert_eq!(input.repeated_text(&key(48, 2), b, at(300)), None);
+        assert_eq!(input.repeated_text(&key(48, 2), b, at(650)), Some('b'));
+        assert_eq!(input.repeated_text(&key(48, 0), b, at(900)), None);
+    }
+
+    #[test]
+    fn a_short_tap_or_disabled_repeat_reports_nothing() {
+        let start = Instant::now();
+        let mut input = repeating_input();
+        input.repeated_text(&key(48, 1), Decoded::Text('b'), start);
+        let c = Decoded::Text('c');
+        let next = input.repeated_text(&key(46, 1), c, start + Duration::from_millis(100));
+        assert_eq!(next, None);
+
+        let mut input = InputState::default();
+        input.repeated_text(&key(48, 1), Decoded::Text('b'), start);
+        let b = Decoded::Text('b');
+        let release = input.repeated_text(&key(48, 0), b, start + Duration::from_secs(5));
+        assert_eq!(release, None);
+    }
+
+    #[test]
+    fn pressing_another_key_ends_the_hold_and_modifiers_do_not() {
+        let mut input = repeating_input();
+        let start = Instant::now();
+        let later = start + Duration::from_secs(1);
+        input.repeated_text(&key(48, 1), Decoded::Text('b'), start);
+        assert_eq!(
+            input.repeated_text(&key(42, 1), Decoded::Modifier, later),
+            None
+        );
+        assert_eq!(
+            input.repeated_text(&key(46, 1), Decoded::Text('c'), later),
+            Some('b')
+        );
+    }
+
+    #[test]
+    fn restarting_after_a_repeat_blocks_a_false_match() {
+        let mut expander = expander("abc");
+        let mut input = InputState::default();
+        expander.push_char('a');
+        expander.push_char('b');
+        restart_after_repeat(&mut expander, &mut input, 'b');
+        assert!(expander.push_char('c').is_none());
     }
 
     #[test]
