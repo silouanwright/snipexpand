@@ -492,7 +492,7 @@ configuration surface.
 
 ## Documentation
 
-- [Prioritized tasks](TASKS.md)
+- Tasks: It's a Plan project `personal.SNIPEXPAND`
 - [Espanso compatibility](docs/compatibility.md)
 - [Espanso-informed design notes](docs/espanso-roadmap.md)
 - [Publishing and managing snippet packs](docs/packs.md)

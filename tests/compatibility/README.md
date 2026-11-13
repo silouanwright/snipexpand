@@ -131,8 +131,8 @@ Neovim. Use that report for current results; the table below is historical.
 These used Wayland injection in the disposable Omarchy guest, 15 ms input events,
 and a 250 ms expansion pause. Zed used software rendering and its dedicated
 synthetic-file profile. See [the VM guide](../vm/README.md) for the guarded command
-and setup, and [TASKS.md](../../TASKS.md#firefoxzed-guest-compatibility--2026-10-23)
-for exact local evidence. This does not validate physical GPUs, new kernels after
+and setup, and the board issue migrated from the "Firefox/Zed guest compatibility —
+2026-10-23" section of `TASKS.md` for exact local evidence. This does not validate physical GPUs, new kernels after
 reboot, non-US keyboard layouts, or broader IME behavior.
 
 ## Historical application matrix

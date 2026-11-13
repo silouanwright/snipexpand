@@ -73,8 +73,8 @@ Espanso migration is intentionally deferred until SnipExpand's desired
 compatibility surface is complete. Building it earlier would target a moving
 format and create avoidable migration churn.
 
-See the [prioritized backlog](../TASKS.md) for the current ordering and detailed
-acceptance criteria.
+See the It's a Plan board (`personal.SNIPEXPAND`) for the current ordering and
+detailed acceptance criteria.
 
 ## Defer or reject by default
 

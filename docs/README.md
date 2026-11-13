@@ -3,7 +3,7 @@
 ## Start here
 
 - [Product README](../README.md): setup, commands, snippet syntax, and limitations.
-- [TASKS.md](../TASKS.md): prioritized backlog and implementation status.
+- Task board: It's a Plan project `personal.SNIPEXPAND`. `TASKS.md` is a stub that points there.
 - [Compatibility](compatibility.md): supported Espanso subset and deliberate differences.
 - [Editor setup](../schemas/README.md): export and associate YAML schemas.
 - [Snippet packs](packs.md): publishing and managing native/compatible packs.
