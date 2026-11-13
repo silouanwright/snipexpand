@@ -70,8 +70,11 @@ CASES = [
     dict(name='unplug-with-shift-held', layout='us',
          keys=keys('d1', '+42', 'x1', 'w700', 'd0') + ' ' + US_TRIGGER, expect='us-ok'),
     dict(name='layout-change-while-running', layout='us', runtime_layout='de', restart=False,
-         keys=keys('z', 'y', 'apostrophe', 'space'), expect='de-ok',
-         known='SNIPEXPAND-43'),
+         keys=keys('z', 'y', 'apostrophe', 'space'), expect='de-ok'),
+    # After an expansion the seat carries our virtual keyboard's startup keymap
+    # until a physical key is used again.
+    dict(name='layout-change-then-two-expansions', layout='us', runtime_layout='de',
+         keys=keys('z', 'y', 'apostrophe', 'space', 'z', 'y', 'apostrophe', 'space'), expect='de-okde-ok'),
     # Opt-in: on the desktop-20261023-v1 image, s2idle never woke and the guest stopped responding.
     dict(name='suspend-resume', layout='us', suspend=True, optional=True,
          keys='w9000 ' + US_TRIGGER, expect='us-ok'),
@@ -218,9 +221,6 @@ def main():
                     raise RuntimeError('Guest focus changed before input')
                 stop(daemon)
                 set_layout(case['layout'], case.get('variant', ''), case.get('options', ''))
-                # The seat reports the last active keyboard's keymap. Use the new
-                # layout once (a Shift tap), as a session would before the daemon starts.
-                drive('--keys', '42')
                 log_start = (out / 'daemon.log').stat().st_size
                 daemon = start_daemon()
                 if case.get('runtime_layout'):

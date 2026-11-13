@@ -55,7 +55,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 # Unix primitives
-nix = { version = "0.31", features = ["signal", "fs"] }
+nix = { version = "0.31", features = ["signal", "fs", "poll"] }
 
 # Error handling
 anyhow = "1"

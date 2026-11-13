@@ -21,6 +21,8 @@ pub enum Decoded {
 
 pub struct KeyDecoder {
     state: xkb::State,
+    /// The keymap in libxkbcommon's canonical form, to recognise a resend.
+    normalized: String,
     /// Devices holding each key down, so two keyboards sharing a key, or one
     /// unplugged with a key held, keep the state consistent.
     held: HashMap<u16, HashSet<PathBuf>>,
@@ -28,14 +30,28 @@ pub struct KeyDecoder {
 
 impl KeyDecoder {
     pub fn from_string(text: &str) -> Option<Self> {
-        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
-        let keymap = xkb::Keymap::new_from_string(
-            &context,
-            text.trim_end_matches('\0').to_string(),
-            xkb::KEYMAP_FORMAT_TEXT_V1,
-            xkb::KEYMAP_COMPILE_NO_FLAGS,
-        )?;
-        Some(Self::new(keymap))
+        parse(text).map(Self::new)
+    }
+
+    /// Switch to a keymap the compositor sent later. Keys still held are
+    /// pressed again in the new state; locks start cleared, as the compositor's
+    /// own state does after a keymap change. Returns `false` for the same keymap.
+    pub fn replace_keymap(&mut self, text: &str) -> bool {
+        let Some(keymap) = parse(text) else {
+            tracing::warn!("Ignoring a seat keymap that does not compile");
+            return false;
+        };
+        let normalized = keymap.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1);
+        if normalized == self.normalized {
+            return false;
+        }
+        let mut state = xkb::State::new(&keymap);
+        for code in self.held.keys() {
+            state.update_key(keycode(*code), xkb::KeyDirection::Down);
+        }
+        self.state = state;
+        self.normalized = normalized;
+        true
     }
 
     /// The system default keymap, for when the compositor sent none.
@@ -47,8 +63,10 @@ impl KeyDecoder {
 
     pub fn new(keymap: xkb::Keymap) -> Self {
         let state = xkb::State::new(&keymap);
+        let normalized = keymap.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1);
         Self {
             state,
+            normalized,
             held: HashMap::new(),
         }
     }
@@ -112,6 +130,16 @@ impl KeyDecoder {
             _ => Decoded::Other,
         }
     }
+}
+
+fn parse(text: &str) -> Option<xkb::Keymap> {
+    let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+    xkb::Keymap::new_from_string(
+        &context,
+        text.trim_end_matches('\0').to_string(),
+        xkb::KEYMAP_FORMAT_TEXT_V1,
+        xkb::KEYMAP_COMPILE_NO_FLAGS,
+    )
 }
 
 fn keycode(evdev_code: u16) -> xkb::Keycode {
@@ -200,6 +228,24 @@ mod tests {
         decoder.key(first, 45, 0);
         decoder.disconnect(second);
         assert_eq!(decoder.key(first, 45, 1), Decoded::Text('x'));
+    }
+
+    fn text(layout: &str) -> String {
+        decoder(layout, "", "").normalized
+    }
+
+    #[test]
+    fn a_new_keymap_takes_effect_and_keeps_held_keys() {
+        let mut decoder = decoder("us", "", "");
+        assert_eq!(tap(&mut decoder, 44), Decoded::Text('z'));
+        assert!(!decoder.replace_keymap(&text("us")));
+        decoder.key(Path::new(KBD), 42, 1);
+        assert!(decoder.replace_keymap(&text("de")));
+        assert_eq!(tap(&mut decoder, 44), Decoded::Text('Y'));
+        decoder.key(Path::new(KBD), 42, 0);
+        assert_eq!(tap(&mut decoder, 40), Decoded::Text('ä'));
+        assert!(!decoder.replace_keymap("not a keymap"));
+        assert_eq!(tap(&mut decoder, 21), Decoded::Text('z'));
     }
 
     #[test]

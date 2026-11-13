@@ -8,7 +8,7 @@ use crate::config::{Config, FcitxSensitiveHint, NonBmpInput};
 use crate::decoder::{Decoded, KeyDecoder};
 use crate::expander::Expander;
 use crate::fcitx5::DirectCommitResult;
-use crate::injector::{ComposeTiming, Injector, InjectorOptions};
+use crate::injector::{ComposeTiming, Injector, InjectorOptions, KeymapWatcher, SeatUpdate};
 use crate::ipc::{IpcCmd, IpcServer};
 use crate::keyboard::{KeyEvent, KeyboardEvent, KeyboardStream};
 use std::time::{Duration, Instant};
@@ -55,6 +55,56 @@ struct PendingExpansion {
     release_code: u16,
     key_released: bool,
     expansion: crate::expander::Expansion,
+}
+
+/// How long to wait for the compositor to answer a sync before decoding a key.
+const SEAT_SYNC_TIMEOUT: Duration = Duration::from_millis(20);
+
+/// Follows the seat keymap after startup. The compositor sends the keymap of
+/// whichever keyboard was used last.
+struct SeatKeymap {
+    watcher: Option<KeymapWatcher>,
+    last_device: Option<std::path::PathBuf>,
+}
+
+impl SeatKeymap {
+    fn new(injector: &Injector) -> Self {
+        Self {
+            watcher: injector.take_keymap_watcher(),
+            last_device: None,
+        }
+    }
+
+    /// Apply keymap and repeat changes before a key is decoded. A press from
+    /// another keyboard waits briefly for the compositor, since it sends that
+    /// keyboard's keymap as it handles the key.
+    fn refresh(&mut self, ev: &KeyEvent, decoder: &mut KeyDecoder, input: &mut InputState) {
+        let Some(watcher) = self.watcher.as_mut() else {
+            return;
+        };
+        let switched = ev.value == 1 && self.last_device.as_ref() != Some(&ev.device);
+        let updates = match watcher.poll(switched.then_some(SEAT_SYNC_TIMEOUT)) {
+            Ok(updates) => updates,
+            Err(error) => {
+                tracing::warn!("Stopped following the seat keymap: {error:#}");
+                self.watcher = None;
+                return;
+            }
+        };
+        if ev.value == 1 {
+            self.last_device = Some(ev.device.clone());
+        }
+        for update in updates {
+            match update {
+                SeatUpdate::Keymap(text) => {
+                    if decoder.replace_keymap(&text) {
+                        tracing::info!("Seat keymap changed; decoding with the new layout");
+                    }
+                }
+                SeatUpdate::RepeatDelay(delay) => input.repeat_delay = delay,
+            }
+        }
+    }
 }
 
 /// A key that types text and is still held, so the client may repeat it.
@@ -273,6 +323,7 @@ pub async fn run(config: Config) -> Result<()> {
         repeat_delay: injector.repeat_delay(),
         ..InputState::default()
     };
+    let mut seat = SeatKeymap::new(&injector);
     let mut enabled = true;
 
     tracing::info!("SnipExpand daemon ready");
@@ -282,6 +333,7 @@ pub async fn run(config: Config) -> Result<()> {
             event = kb_stream.next_event() => {
                 match event {
                     Some(KeyboardEvent::Key(ev)) => {
+                        seat.refresh(&ev, &mut decoder, &mut input);
                         let decoded = decoder.key(&ev.device, ev.code, ev.value);
                         if MODIFIER_KEYS.contains(&ev.code) {
                             input.update_modifier(&ev.device, ev.code, ev.value);

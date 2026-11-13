@@ -41,7 +41,7 @@ All typing goes through uinput devices inside the guest (`examples/e2e_type.rs
 | Second layout group | `us,ru` after a group switch | Pass (fixed in SNIPEXPAND-40) |
 | Dead keys and Compose | `us(intl)` dead acute, Compose `' e` | Fail: SNIPEXPAND-41 |
 | Key repeat | Held key before a trigger, held key inside or at the end of a trigger | Pass (fixed in SNIPEXPAND-42) |
-| Layout change at runtime | `us` to `de` while the daemon runs | Fail: SNIPEXPAND-43 |
+| Layout change at runtime | `us` to `de` while the daemon runs, then two expansions | Pass (fixed in SNIPEXPAND-43) |
 | Fast typing | Ten triggers at 5 ms per key | Fail: SNIPEXPAND-44 |
 | Multiple keyboards and hotplug | Shift on a second keyboard; unplug with Shift held | Pass |
 | Suspend and resume | `rtcwake -m freeze` | Not run: the guest never woke |
@@ -60,12 +60,16 @@ daemon restarts its buffer from one copy of the held character and drops a
 pending expansion. A trigger therefore cannot fire on text that repeat has
 changed, and the next word still starts after a non-boundary character.
 
-### Stale keymap at startup
+### Keymap changes and the startup keymap
 
-Hyprland sends a seat's keymap from the last keyboard that was used. After a
-layout change, the daemon can start with the old keymap until a key on the
-new layout is pressed. The campaign taps Shift before starting the daemon to
-work around this. SNIPEXPAND-43 tracks the fix; when it lands, remove the tap.
+Hyprland sends a seat's keymap from the last keyboard that was used, which can
+be a removed device or our own virtual keyboard. The daemon keeps its
+`wl_keyboard` open and switches to every new keymap the compositor sends.
+Before decoding a press from another keyboard, it asks the compositor for a
+sync (at most 20 ms), so the keymap sent for that key arrives first. The
+daemon's own virtual keyboards upload keymaps named `snipexpand…`; those are
+ignored when the compositor sends them back. The campaign no longer taps Shift before
+starting the daemon.
 
 ### Suspend
 

@@ -61,6 +61,11 @@ journalctl --user -u snipexpand -f
   the uinput fallback.
 - `uinput` timing delays matter. Removing them causes modifier bleed and scrambled output.
 - The Wayland keymap payload may include a trailing `\0`; trim it before building XKB structures.
+- The seat keymap follows the last keyboard used, including SnipExpand's own
+  virtual keyboards. Their keymaps carry an `xkb_keycodes "snipexpand…"`
+  name so the daemon, which keeps its `wl_keyboard` open, never decodes with
+  them. It syncs with the compositor before decoding a press from a different
+  keyboard.
 - Config watcher threads must not block runtime shutdown.
 - Duplicate triggers are rejected with both source paths. Immediate-mode
   prefix conflicts are valid but must be reported as unreachable triggers.

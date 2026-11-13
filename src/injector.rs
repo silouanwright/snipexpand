@@ -10,8 +10,8 @@ use std::sync::{
 };
 use std::thread;
 use wayland_client::{
-    protocol::{wl_keyboard, wl_registry, wl_seat},
-    Connection, Dispatch, EventQueue, QueueHandle, WEnum,
+    protocol::{wl_callback, wl_keyboard, wl_registry, wl_seat},
+    Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum,
 };
 use wayland_protocols_misc::zwp_input_method_v2::client::{
     zwp_input_method_manager_v2::ZwpInputMethodManagerV2, zwp_input_method_v2::ZwpInputMethodV2,
@@ -172,6 +172,7 @@ enum InjectionCmd {
 
 pub struct Injector {
     tx: mpsc::SyncSender<InjectionCmd>,
+    keymap_watcher: std::sync::Mutex<Option<KeymapWatcher>>,
     keymap: KeymapLookup,
     keymap_text: String,
     repeat_delay: Option<std::time::Duration>,
@@ -212,7 +213,7 @@ impl Injector {
             compose_timing,
             wayland_text_chars,
         } = options;
-        let (keymap_tx, keymap_rx) = mpsc::channel::<KeymapData>();
+        let (keymap_tx, keymap_rx) = mpsc::channel::<(KeymapData, Option<KeymapWatcher>)>();
         let (cmd_tx, cmd_rx) = mpsc::sync_channel::<InjectionCmd>(512);
 
         // Thread 1: get XKB keymap from Wayland compositor, then exit.
@@ -220,19 +221,21 @@ impl Injector {
         let injection_delay_ms = Arc::new(AtomicU64::new(delay_ms));
         thread::Builder::new()
             .name("snipexpand-keymap".into())
-            .spawn(move || match wayland_keymap_thread(keymap_tx.clone()) {
-                Ok(()) => {}
+            .spawn(move || match KeymapWatcher::connect() {
+                Ok((data, watcher)) => {
+                    let _ = keymap_tx.send((data, Some(watcher)));
+                }
                 Err(e) => {
                     tracing::warn!(
                         "Wayland keymap unavailable ({}), falling back to system default",
                         e
                     );
-                    let _ = keymap_tx.send(KeymapLookup::build_default_data());
+                    let _ = keymap_tx.send((KeymapLookup::build_default_data(), None));
                 }
             })
             .context("Failed to spawn keymap thread")?;
 
-        let keymap = keymap_rx
+        let (keymap, watcher) = keymap_rx
             .recv_timeout(std::time::Duration::from_secs(5))
             .context("Timed out waiting for keymap")?;
 
@@ -276,6 +279,7 @@ impl Injector {
         );
         Ok(Self {
             tx: cmd_tx,
+            keymap_watcher: std::sync::Mutex::new(watcher),
             keymap: keymap.lookup,
             keymap_text: keymap.text,
             repeat_delay: repeat_delay(keymap.repeat),
@@ -285,6 +289,11 @@ impl Injector {
             compose_settle_ms: AtomicU64::new(compose_timing.settle_ms),
             backend: active_backend,
         })
+    }
+
+    /// The live seat keyboard, for keymap and repeat changes after startup.
+    pub fn take_keymap_watcher(&self) -> Option<KeymapWatcher> {
+        self.keymap_watcher.lock().ok()?.take()
     }
 
     /// How long a key is held before clients repeat it; `None` when repeat is off.
@@ -794,6 +803,7 @@ impl WaylandKeyboard {
         if keymap.is_empty() {
             anyhow::bail!("cannot create Wayland virtual keyboard without a keymap");
         }
+        let keymap = &mark_own_keymap(keymap);
         let connection = Connection::connect_to_env().context("connect to Wayland display")?;
         let display = connection.display();
         let mut queue = connection.new_event_queue::<VirtualKeyboardState>();
@@ -1168,6 +1178,25 @@ fn resolve_wayland_text(
         .collect()
 }
 
+/// Section name that marks keymaps uploaded by our virtual keyboards. The
+/// compositor sends them back to every seat client when one of our keyboards
+/// becomes the active one; the decoder must not adopt them.
+const OWN_KEYCODES_NAME: &str = "snipexpand";
+
+fn mark_own_keymap(keymap: &str) -> String {
+    let section = regex::Regex::new(r#"xkb_keycodes\s*(?:"[^"]*")?\s*\{"#).expect("valid regex");
+    section
+        .replace(
+            keymap,
+            format!("xkb_keycodes \"{OWN_KEYCODES_NAME}-virtual\" {{").as_str(),
+        )
+        .into_owned()
+}
+
+fn is_own_keymap(keymap: &str) -> bool {
+    keymap.contains(&format!("xkb_keycodes \"{OWN_KEYCODES_NAME}"))
+}
+
 fn upload_keymap(keyboard: &ZwpVirtualKeyboardV1, keymap: &str) -> Result<()> {
     let name = std::ffi::CString::new("snipexpand-text-keymap")?;
     let fd =
@@ -1497,10 +1526,16 @@ fn injection_thread(
 // Wayland keymap thread. It reads only the keymap; no virtual keyboard protocol is needed.
 // ---------------------------------------------------------------------------
 
+#[derive(Default)]
 struct WaylandKeymapState {
     seat: Option<wl_seat::WlSeat>,
+    keyboard: Option<wl_keyboard::WlKeyboard>,
     keymap: Option<KeymapData>,
     repeat: Option<(i32, i32)>,
+    /// Set once the startup keymap is taken; later events become updates.
+    started: bool,
+    updates: Vec<SeatUpdate>,
+    synced: u64,
 }
 
 fn read_wayland_keymap(fd: std::os::fd::OwnedFd, size: u32) -> Result<String> {
@@ -1518,44 +1553,112 @@ fn read_wayland_keymap(fd: std::os::fd::OwnedFd, size: u32) -> Result<String> {
     String::from_utf8(bytes).context("Wayland keymap was not UTF-8")
 }
 
-fn wayland_keymap_thread(keymap_tx: mpsc::Sender<KeymapData>) -> Result<()> {
-    let conn = Connection::connect_to_env()
-        .context("Failed to connect to Wayland display (WAYLAND_DISPLAY not set?)")?;
-    let display = conn.display();
-    let mut event_queue = conn.new_event_queue::<WaylandKeymapState>();
-    let qh = event_queue.handle();
+/// A change the compositor reported for the seat keyboard after startup.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SeatUpdate {
+    Keymap(String),
+    RepeatDelay(Option<std::time::Duration>),
+}
 
-    let mut state = WaylandKeymapState {
-        seat: None,
-        keymap: None,
-        repeat: None,
-    };
+/// Keeps the seat's `wl_keyboard` open after startup. The compositor sends a
+/// new keymap whenever the layout changes or another keyboard becomes active.
+pub struct KeymapWatcher {
+    connection: Connection,
+    queue: EventQueue<WaylandKeymapState>,
+    state: WaylandKeymapState,
+    sync_serial: u64,
+}
 
-    display.get_registry(&qh, ());
-    event_queue.roundtrip(&mut state)?;
-    event_queue.roundtrip(&mut state)?;
+impl KeymapWatcher {
+    fn connect() -> Result<(KeymapData, Self)> {
+        let connection = Connection::connect_to_env()
+            .context("Failed to connect to Wayland display (WAYLAND_DISPLAY not set?)")?;
+        let display = connection.display();
+        let mut queue = connection.new_event_queue::<WaylandKeymapState>();
+        let qh = queue.handle();
 
-    let Some(seat) = state.seat.clone() else {
-        anyhow::bail!("No wl_seat in compositor globals");
-    };
+        let mut state = WaylandKeymapState::default();
 
-    // Requesting a keyboard normally causes the compositor to immediately send
-    // wl_keyboard.keymap. Retry transient empty or malformed startup maps.
-    for _ in 0..3 {
-        seat.get_keyboard(&qh, ());
-        event_queue.roundtrip(&mut state)?;
-        if state.keymap.is_some() {
-            break;
+        display.get_registry(&qh, ());
+        queue.roundtrip(&mut state)?;
+        queue.roundtrip(&mut state)?;
+
+        let Some(seat) = state.seat.clone() else {
+            anyhow::bail!("No wl_seat in compositor globals");
+        };
+
+        // Requesting a keyboard normally causes the compositor to immediately send
+        // wl_keyboard.keymap. Retry transient empty or malformed startup maps.
+        for _ in 0..3 {
+            let keyboard = seat.get_keyboard(&qh, ());
+            queue.roundtrip(&mut state)?;
+            if state.keymap.is_some() {
+                state.keyboard = Some(keyboard);
+                break;
+            }
+            if keyboard.version() >= 3 {
+                keyboard.release();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
         }
-        std::thread::sleep(std::time::Duration::from_millis(25));
+
+        let Some(mut keymap) = state.keymap.take() else {
+            anyhow::bail!("Compositor did not send a keyboard keymap");
+        };
+        keymap.repeat = state.repeat;
+        state.started = true;
+        Ok((
+            keymap,
+            Self {
+                connection,
+                queue,
+                state,
+                sync_serial: 0,
+            },
+        ))
     }
 
-    let Some(mut keymap) = state.keymap.take() else {
-        anyhow::bail!("Compositor did not send a keyboard keymap");
-    };
-    keymap.repeat = state.repeat;
-    let _ = keymap_tx.send(keymap);
-    Ok(())
+    /// Collect the updates the compositor has sent. With `sync`, first wait up
+    /// to that long for the compositor to answer a sync request, so events it
+    /// sent for input it has already processed are included.
+    pub fn poll(&mut self, sync: Option<std::time::Duration>) -> Result<Vec<SeatUpdate>> {
+        let target = sync.map(|_| {
+            self.sync_serial += 1;
+            let serial = self.sync_serial;
+            self.connection.display().sync(&self.queue.handle(), serial);
+            serial
+        });
+        self.connection.flush()?;
+        let deadline = std::time::Instant::now() + sync.unwrap_or_default();
+        loop {
+            self.queue.dispatch_pending(&mut self.state)?;
+            if target.is_some_and(|serial| self.state.synced >= serial) {
+                break;
+            }
+            let Some(guard) = self.queue.prepare_read() else {
+                continue;
+            };
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            let timeout = nix::poll::PollTimeout::from(remaining.as_millis().min(1000) as u16);
+            let mut fds = [nix::poll::PollFd::new(
+                guard.connection_fd(),
+                nix::poll::PollFlags::POLLIN,
+            )];
+            if nix::poll::poll(&mut fds, timeout)? == 0 {
+                if target.is_some() {
+                    tracing::debug!("Compositor did not answer the keymap sync in time");
+                }
+                break;
+            }
+            match guard.read() {
+                Ok(_) => {}
+                Err(wayland_client::backend::WaylandError::Io(error))
+                    if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(std::mem::take(&mut self.state.updates))
+    }
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for WaylandKeymapState {
@@ -1583,6 +1686,21 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WaylandKeymapState {
     }
 }
 
+impl Dispatch<wl_callback::WlCallback, u64> for WaylandKeymapState {
+    fn event(
+        state: &mut Self,
+        _: &wl_callback::WlCallback,
+        event: wl_callback::Event,
+        serial: &u64,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_callback::Event::Done { .. } = event {
+            state.synced = state.synced.max(*serial);
+        }
+    }
+}
+
 impl Dispatch<wl_seat::WlSeat, ()> for WaylandKeymapState {
     fn event(
         _: &mut Self,
@@ -1606,6 +1724,11 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandKeymapState {
     ) {
         if let wl_keyboard::Event::RepeatInfo { rate, delay } = event {
             state.repeat = Some((rate, delay));
+            if state.started {
+                state
+                    .updates
+                    .push(SeatUpdate::RepeatDelay(repeat_delay(state.repeat)));
+            }
             return;
         }
         if let wl_keyboard::Event::Keymap { format, fd, size } = event {
@@ -1623,6 +1746,14 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandKeymapState {
                     return;
                 }
             };
+            if state.started {
+                if is_own_keymap(&keymap_str) {
+                    tracing::debug!("Ignoring the keymap of our own virtual keyboard");
+                } else {
+                    state.updates.push(SeatUpdate::Keymap(keymap_str));
+                }
+                return;
+            }
             let data = KeymapData {
                 lookup: KeymapLookup::build(&keymap_str),
                 text: keymap_str,
@@ -1664,6 +1795,29 @@ mod tests {
             assert!(SAFE_TEXT_CODES.contains(&codes[&character]));
             assert_eq!(lookup.lookup(character).unwrap().level, 0);
         }
+    }
+
+    #[test]
+    fn own_virtual_keymaps_are_recognised_after_a_compositor_round_trip() {
+        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let us = xkb::Keymap::new_from_names(&context, "evdev", "pc105", "us", "", None, 0)
+            .unwrap()
+            .get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1);
+        assert!(!is_own_keymap(&us));
+        let round_trip = |text: &str| {
+            xkb::Keymap::new_from_string(
+                &context,
+                text.to_string(),
+                xkb::KEYMAP_FORMAT_TEXT_V1,
+                xkb::KEYMAP_COMPILE_NO_FLAGS,
+            )
+            .unwrap()
+            .get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1)
+        };
+        let marked = round_trip(&mark_own_keymap(&us));
+        assert!(is_own_keymap(&marked));
+        let (text, _) = &build_text_keymaps("é")[0];
+        assert!(is_own_keymap(&round_trip(text)));
     }
 
     #[test]
