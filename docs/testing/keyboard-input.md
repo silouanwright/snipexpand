@@ -31,7 +31,7 @@ SNIPEXPAND_VM_CAMPAIGN=input SNIPEXPAND_VM_INPUT_ONLY=suspend-resume python3 tes
 All typing goes through uinput devices inside the guest (`examples/e2e_type.rs
 --keys`). Nothing touches the host desktop.
 
-## Results (2026-11-05, desktop-20261023-v1 image)
+## Results (2026-11-13, desktop-20261023-v1 image)
 
 | Area | Cases | Result |
 | --- | --- | --- |
