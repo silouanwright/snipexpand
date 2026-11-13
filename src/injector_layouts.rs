@@ -1,5 +1,7 @@
 //! Physical-key decoding checked against libxkbcommon for real XKB layouts.
 use super::*;
+use crate::decoder::{Decoded, KeyDecoder};
+use std::path::Path;
 
 const SHIFT: u32 = 42;
 const ALTGR: u32 = 100;
@@ -75,6 +77,26 @@ fn reference(keymap: &xkb::Keymap, held: &[u32], code: u32) -> Option<char> {
     (ch != '\0' && !ch.is_control()).then_some(ch)
 }
 
+/// Decode `code` with fresh state and the given keys held, like a client would.
+fn decode(keymap: &xkb::Keymap, held: &[u32], code: u32) -> Option<char> {
+    let mut decoder = KeyDecoder::new(keymap.clone());
+    let device = Path::new("/dev/input/event1");
+    for key in held {
+        decoder.key(device, *key as u16, 1);
+    }
+    match decoder.key(device, code as u16, 1) {
+        Decoded::Text(ch) => Some(ch),
+        _ => None,
+    }
+}
+
+fn levels_held(shift: bool, altgr: bool) -> Vec<u32> {
+    [(shift, SHIFT), (altgr, ALTGR)]
+        .into_iter()
+        .filter_map(|(on, key)| on.then_some(key))
+        .collect()
+}
+
 fn mismatches(
     layout: &str,
     variant: &str,
@@ -82,16 +104,12 @@ fn mismatches(
     levels: &[(bool, bool)],
 ) -> Vec<String> {
     let map = keymap(layout, variant, "");
-    let decoded = KeymapLookup::build_from_xkb(&map);
     let mut found = Vec::new();
     for code in codes {
         for &(shift, altgr) in levels {
-            let held: Vec<u32> = [(shift, SHIFT), (altgr, ALTGR)]
-                .into_iter()
-                .filter_map(|(on, key)| on.then_some(key))
-                .collect();
+            let held = levels_held(shift, altgr);
             let want = reference(&map, &held, code);
-            let got = decoded.decode(code, shift, altgr);
+            let got = decode(&map, &held, code);
             if want != got {
                 found.push(format!(
                     "{layout}({variant}) key {code} shift={shift} altgr={altgr}: xkb {want:?}, decoded {got:?}"
@@ -150,9 +168,9 @@ fn non_us_layouts_decode_their_own_letters() {
         ("il", 30, false, false, 'ש'),
     ];
     for (layout, code, shift, altgr, expected) in cases {
-        let lookup = KeymapLookup::build_from_xkb(&keymap(layout, "", ""));
+        let map = keymap(layout, "", "");
         assert_eq!(
-            lookup.decode(code, shift, altgr),
+            decode(&map, &levels_held(shift, altgr), code),
             Some(expected),
             "{layout} key {code}"
         );
@@ -162,12 +180,15 @@ fn non_us_layouts_decode_their_own_letters() {
 #[test]
 fn injection_table_round_trips_through_decode() {
     for (layout, variant) in LAYOUTS {
-        let lookup = KeymapLookup::build_from_xkb(&keymap(layout, variant, ""));
+        let map = keymap(layout, variant, "");
+        let lookup = KeymapLookup::build_from_xkb(&map);
+        let level3 = ALTGR_LAYOUTS.contains(&(layout, variant));
         for (ch, info) in &lookup.table {
-            if info.level > 3 || ch.is_control() {
+            if info.level > 3 || (info.level >= 2 && !level3) || ch.is_control() {
                 continue;
             }
-            let decoded = lookup.decode(info.evdev_code, info.level & 1 == 1, info.level >= 2);
+            let held = levels_held(info.level & 1 == 1, info.level >= 2);
+            let decoded = decode(&map, &held, info.evdev_code);
             assert_eq!(
                 decoded,
                 Some(*ch),
@@ -179,15 +200,17 @@ fn injection_table_round_trips_through_decode() {
 }
 
 #[test]
-fn only_the_first_layout_group_is_decoded() {
-    // Documents current behavior: with "us,ru" the second group is never consulted.
-    let lookup = KeymapLookup::build_from_xkb(&keymap("us,ru", "", "grp:alt_shift_toggle"));
-    assert_eq!(lookup.decode(39, false, false), Some(';'));
-    assert!(lookup.lookup('ж').is_none());
+fn second_layout_group_is_decoded_after_a_group_switch() {
+    let map = keymap("us,ru", "", "grp:alt_shift_toggle");
+    let mut decoder = KeyDecoder::new(map);
+    let device = Path::new("/dev/input/event1");
+    for (code, value) in [(56, 1), (42, 1), (42, 0), (56, 0)] {
+        decoder.key(device, code, value);
+    }
+    assert_eq!(decoder.key(device, 39, 1), Decoded::Text('ж'));
 }
 
 #[test]
-#[ignore = "SNIPEXPAND-39: Shift or AltGr on keys without that level falls back in XKB but cancels input here"]
 fn modifiers_on_keys_without_that_level_fall_back_like_xkb() {
     let found: Vec<String> = LAYOUTS
         .iter()
@@ -205,13 +228,13 @@ fn modifiers_on_keys_without_that_level_fall_back_like_xkb() {
 }
 
 #[test]
-#[ignore = "SNIPEXPAND-39: keys remapped to editing keysyms are decoded as control characters"]
 fn remapped_editing_keys_are_never_decoded_as_text() {
     for (layout, variant, options) in [("us", "colemak", ""), ("us", "", "caps:backspace")] {
-        let lookup = KeymapLookup::build_from_xkb(&keymap(layout, variant, options));
-        let decoded = lookup.decode(CAPS, false, false);
-        assert!(
-            decoded.is_none_or(|ch| !ch.is_control()),
+        let mut decoder = KeyDecoder::new(keymap(layout, variant, options));
+        let decoded = decoder.key(Path::new("/dev/input/event1"), CAPS as u16, 1);
+        assert_eq!(
+            decoded,
+            Decoded::Backspace,
             "{layout}({variant}) {options}: Caps Lock decodes as {decoded:?}"
         );
     }

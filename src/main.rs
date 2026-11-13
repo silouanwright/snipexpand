@@ -2,6 +2,7 @@ mod app;
 mod config;
 mod daemon;
 mod date;
+mod decoder;
 mod expander;
 mod fcitx5;
 mod groups;

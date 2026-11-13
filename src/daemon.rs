@@ -1,10 +1,11 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use tokio::io::AsyncWriteExt;
 use tokio::signal::unix::{signal, SignalKind};
 
 use crate::config::{Config, FcitxSensitiveHint, NonBmpInput};
+use crate::decoder::{Decoded, KeyDecoder};
 use crate::expander::Expander;
 use crate::fcitx5::DirectCommitResult;
 use crate::injector::{ComposeTiming, Injector, InjectorOptions};
@@ -12,9 +13,6 @@ use crate::ipc::{IpcCmd, IpcServer};
 use crate::keyboard::{KeyboardEvent, KeyboardStream};
 
 // evdev KEY codes (Linux input-event-codes.h)
-const KEY_BACKSPACE: u16 = 14;
-const KEY_TAB: u16 = 15;
-const KEY_ENTER: u16 = 28;
 const MODIFIER_KEYS: &[u16] = &[
     29,  // KEY_LEFTCTRL
     42,  // KEY_LEFTSHIFT
@@ -129,6 +127,9 @@ pub async fn run(config: Config) -> Result<()> {
         wayland_text_chars: wayland_text_characters(&config),
     })?;
     tracing::info!("Injection keyboard ready");
+    let mut decoder = KeyDecoder::from_string(injector.keymap_text())
+        .or_else(KeyDecoder::system_default)
+        .context("No usable XKB keymap for decoding keys")?;
 
     // Open evdev keyboard stream
     let mut kb_stream = KeyboardStream::new().await?;
@@ -217,6 +218,7 @@ pub async fn run(config: Config) -> Result<()> {
             event = kb_stream.next_event() => {
                 match event {
                     Some(KeyboardEvent::Key(ev)) => {
+                        let decoded = decoder.key(&ev.device, ev.code, ev.value);
                         if MODIFIER_KEYS.contains(&ev.code) {
                             input.update_modifier(&ev.device, ev.code, ev.value);
                             if SHORTCUT_MODIFIERS.contains(&ev.code) {
@@ -232,12 +234,12 @@ pub async fn run(config: Config) -> Result<()> {
                         }
                         refresh_app_profile(&config, &mut expander, &injector, &mut input);
                         match ev.code {
-                            _ if ev.value == 0 && ev.code == KEY_BACKSPACE => {
+                            _ if ev.value == 0 && decoded == Decoded::Backspace => {
                                 if let Some(previous) = input.pending_undo.take() {
                                     complete_undo(&injector, &mut expander, previous);
                                 }
                             }
-                            _ if ev.value == 2 && ev.code == KEY_BACKSPACE => {
+                            _ if ev.value == 2 && decoded == Decoded::Backspace => {
                                 // A held Backspace means continuous deletion, not expansion undo.
                                 input.pending_undo = None;
                                 expander.reset();
@@ -247,12 +249,13 @@ pub async fn run(config: Config) -> Result<()> {
                             }
                             _ if ev.value == 1 => {
                                 // Key press only. Repeat events flood the buffer.
-                                handle_key_event(&ev, &mut expander, &injector, &mut input);
+                                handle_key_event(&ev, decoded, &mut expander, &mut input);
                             }
                             _ => {}
                         }
                     }
                     Some(KeyboardEvent::Disconnected(device)) => {
+                        decoder.disconnect(&device);
                         input.disconnect_device(&device);
                         cancel_input_context(&mut expander, &mut input);
                     }
@@ -382,8 +385,8 @@ fn is_config_change(kind: &notify::EventKind) -> bool {
 
 fn handle_key_event(
     ev: &crate::keyboard::KeyEvent,
+    decoded: Decoded,
     expander: &mut Expander,
-    injector: &Injector,
     input: &mut InputState,
 ) {
     if input.shortcut_held() {
@@ -396,50 +399,42 @@ fn handle_key_event(
         return;
     }
 
-    if ev.code == KEY_BACKSPACE {
-        if let Some(previous) = input.undo.take() {
-            input.pending_undo = Some(previous);
+    let ch = match decoded {
+        Decoded::Modifier => return,
+        Decoded::Backspace => {
+            if let Some(previous) = input.undo.take() {
+                input.pending_undo = Some(previous);
+                return;
+            }
+            expander.pop_char();
             return;
         }
-        expander.pop_char();
-        return;
-    }
-
-    if ev.code == KEY_ENTER || ev.code == KEY_TAB {
-        input.undo = None;
-        input.pending_undo = None;
-        let character = if ev.code == KEY_ENTER { '\n' } else { '\t' };
-        if let Some(expansion) = expander.push_char(character) {
-            queue_expansion(input, ev.code, expansion);
-        }
-        return;
-    }
-
-    // Use the actual XKB keymap to decode the keypress for any keyboard layout.
-    if let Some(ch) =
-        injector
-            .keymap()
-            .decode(ev.code as u32, input.shift_held(), input.altgr_held())
-    {
-        input.undo = None;
-        input.pending_undo = None;
-        tracing::debug!(
-            "key {} (shift={} altgr={}) -> {:?}",
-            ev.code,
-            input.shift_held(),
-            input.altgr_held(),
-            ch
-        );
-        if let Some(expansion) = expander.push_char(ch) {
-            tracing::info!(
-                "Trigger matched; waiting for key release ({} backspaces + {} chars)",
-                expansion.delete_count,
-                expansion.text.len()
+        Decoded::Enter => '\n',
+        Decoded::Tab => '\t',
+        Decoded::Text(ch) => {
+            tracing::debug!(
+                "key {} (shift={} altgr={}) -> {:?}",
+                ev.code,
+                input.shift_held(),
+                input.altgr_held(),
+                ch
             );
-            queue_expansion(input, ev.code, expansion);
+            ch
         }
-    } else {
-        cancel_input_context(expander, input);
+        Decoded::Other => {
+            cancel_input_context(expander, input);
+            return;
+        }
+    };
+    input.undo = None;
+    input.pending_undo = None;
+    if let Some(expansion) = expander.push_char(ch) {
+        tracing::info!(
+            "Trigger matched; waiting for key release ({} backspaces + {} chars)",
+            expansion.delete_count,
+            expansion.text.len()
+        );
+        queue_expansion(input, ev.code, expansion);
     }
 }
 

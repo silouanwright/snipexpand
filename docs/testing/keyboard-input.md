@@ -1,11 +1,11 @@
 # Keyboard and input tests
 
-SnipExpand reads raw evdev keys and decodes them through the XKB keymap it gets
-from the Wayland seat. These tests check that decoding against real layouts,
+SnipExpand reads raw evdev keys and decodes them through a live `xkb::State`
+built from the keymap it gets from the Wayland seat (`src/decoder.rs`). These tests check that decoding against real layouts,
 modifiers, and devices. Two layers cover it:
 
-- **Unit tests** in `src/injector_layouts.rs` compare the decoder with an
-  `xkb::State` reference on 18 layouts. They run with `cargo test --locked`.
+- **Unit tests** in `src/injector_layouts.rs` and `src/decoder.rs` compare the
+  decoder with an `xkb::State` reference on 18 layouts. They run with `cargo test --locked`.
 - **The VM input campaign** types raw keycodes into Firefox in the disposable
   Omarchy guest and compares the field text with the expected result.
 
@@ -37,8 +37,8 @@ All typing goes through uinput devices inside the guest (`examples/e2e_type.rs
 | --- | --- | --- |
 | Non-US layouts | `de` letters and AltGr `@`, `fr` accent, `ru`, `us(dvorak)` | Pass |
 | Held modifiers | Shift held across a trigger, Ctrl shortcut cancels | Pass |
-| Shift+Space and Caps Lock | Shift+Space ends a trigger, Caps Lock letters, Caps remapped to Backspace | Fail: SNIPEXPAND-39 |
-| Second layout group | `us,ru` after a group switch | Fail: SNIPEXPAND-40 |
+| Shift+Space and Caps Lock | Shift+Space ends a trigger, Caps Lock letters, Caps remapped to Backspace | Pass (fixed in SNIPEXPAND-39) |
+| Second layout group | `us,ru` after a group switch | Pass (fixed in SNIPEXPAND-40) |
 | Dead keys and Compose | `us(intl)` dead acute, Compose `' e` | Fail: SNIPEXPAND-41 |
 | Key repeat | Held key before a trigger passes; held key inside a trigger fires falsely | Fail: SNIPEXPAND-42 |
 | Layout change at runtime | `us` to `de` while the daemon runs | Fail: SNIPEXPAND-43 |
@@ -46,9 +46,10 @@ All typing goes through uinput devices inside the guest (`examples/e2e_type.rs
 | Multiple keyboards and hotplug | Shift on a second keyboard; unplug with Shift held | Pass |
 | Suspend and resume | `rtcwake -m freeze` | Not run: the guest never woke |
 
-The unit tests found the same Shift+Space, AltGr fallback, and remapped-key
-problems as the VM (SNIPEXPAND-39). They also confirm that only the first
-layout group is decoded (SNIPEXPAND-40).
+The decoder feeds every key press and release from all keyboards into one XKB
+state, so Caps Lock, level fallback (Shift+Space), group switches, and keys a
+layout remaps to BackSpace, Return or Tab behave as they do in a client. The
+unit tests cover the same cases as the VM.
 
 ### Stale keymap at startup
 

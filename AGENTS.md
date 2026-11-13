@@ -9,6 +9,7 @@
 - `src/main.rs`: CLI entry point, subcommands, daemon startup, service installer
 - `src/daemon.rs`: main async runtime and event loop
 - `src/keyboard.rs`: physical keyboard discovery and evdev event ingestion
+- `src/decoder.rs`: decodes physical keys through a live XKB state
 - `src/injector.rs`: XKB keymaps, persistent Wayland injection, and uinput fallback
 - `src/expander.rs`: rolling buffer and trigger matching
 - `src/config.rs`: strict YAML loading and validation
@@ -40,7 +41,9 @@ journalctl --user -u snipexpand -f
 ## Architecture notes
 
 - Physical keyboard input comes from `/dev/input/event*`.
-- The daemon tracks modifier state and decodes keys with the actual XKB keymap.
+- The daemon decodes keys through an `xkb::State` fed with every physical key
+  press and release, so locked modifiers, level fallback, layout groups, and
+  remapped editing keys follow the seat keymap.
 - `Expander` performs suffix matching against typed match records, including
   word boundaries and configurable Space/Enter/Tab termination.
 - Injection sends backspaces first, expanded text, then any Left-arrow events

@@ -39,8 +39,6 @@ pub struct KeyInfo {
 #[derive(Clone)]
 pub struct KeymapLookup {
     table: HashMap<char, KeyInfo>,
-    /// Reverse lookup: (evdev_code, xkb_level) → char, for decoding physical keypresses.
-    input_table: HashMap<(u32, u32), char>,
 }
 
 struct KeymapData {
@@ -61,7 +59,6 @@ impl KeymapLookup {
             tracing::error!("Failed to parse XKB keymap string");
             return Self {
                 table: HashMap::new(),
-                input_table: HashMap::new(),
             };
         };
         Self::build_from_xkb(&keymap)
@@ -82,7 +79,6 @@ impl KeymapLookup {
             KeymapData {
                 lookup: Self {
                     table: HashMap::new(),
-                    input_table: HashMap::new(),
                 },
                 text: String::new(),
             }
@@ -91,7 +87,6 @@ impl KeymapLookup {
 
     fn build_from_xkb(keymap: &xkb::Keymap) -> Self {
         let mut table: HashMap<char, KeyInfo> = HashMap::new();
-        let mut input_table: HashMap<(u32, u32), char> = HashMap::new();
         keymap.key_for_each(|km, kc| {
             let xkb_code = kc.raw();
             if xkb_code < 8 {
@@ -108,29 +103,15 @@ impl KeymapLookup {
                 for sym in km.key_get_syms_by_level(kc, layout, level) {
                     if let Some(ch) = keysym_to_char(*sym) {
                         table.entry(ch).or_insert(KeyInfo { evdev_code, level });
-                        // Also record (evdev_code, level) → char for input decoding.
-                        input_table.entry((evdev_code, level)).or_insert(ch);
                     }
                 }
             }
         });
-        Self { table, input_table }
+        Self { table }
     }
 
     pub fn lookup(&self, ch: char) -> Option<&KeyInfo> {
         self.table.get(&ch)
-    }
-
-    /// Decode a physical keypress to a char using the actual XKB keymap.
-    /// `shift` = left/right Shift held; `altgr` = AltGr (right Alt) held.
-    pub fn decode(&self, evdev_code: u32, shift: bool, altgr: bool) -> Option<char> {
-        let level: u32 = match (shift, altgr) {
-            (false, false) => 0,
-            (true, false) => 1,
-            (false, true) => 2,
-            (true, true) => 3,
-        };
-        self.input_table.get(&(evdev_code, level)).copied()
     }
 }
 
@@ -177,6 +158,7 @@ enum InjectionCmd {
 pub struct Injector {
     tx: mpsc::SyncSender<InjectionCmd>,
     keymap: KeymapLookup,
+    keymap_text: String,
     delay_ms: Arc<AtomicU64>,
     settle_ms: AtomicU64,
     compose_delay_ms: AtomicU64,
@@ -279,6 +261,7 @@ impl Injector {
         Ok(Self {
             tx: cmd_tx,
             keymap: keymap.lookup,
+            keymap_text: keymap.text,
             delay_ms: injection_delay_ms,
             settle_ms: AtomicU64::new(settle_ms),
             compose_delay_ms: AtomicU64::new(compose_timing.delay_ms),
@@ -287,8 +270,9 @@ impl Injector {
         })
     }
 
-    pub fn keymap(&self) -> &KeymapLookup {
-        &self.keymap
+    /// The seat keymap received at startup, as XKB text.
+    pub fn keymap_text(&self) -> &str {
+        &self.keymap_text
     }
 
     pub fn backend(&self) -> &'static str {
@@ -1730,7 +1714,6 @@ mod tests {
                     },
                 ),
             ]),
-            input_table: HashMap::new(),
         };
         assert_eq!(
             resolve_unicode_compose(&keymap, '🧐').unwrap(),
@@ -1791,7 +1774,6 @@ mod tests {
                     level: 0,
                 },
             )]),
-            input_table: HashMap::new(),
         };
         let error = resolve_unicode_compose(&keymap, '🙂').unwrap_err();
         assert!(error.to_string().contains("compose key '1'"));
