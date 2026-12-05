@@ -1,10 +1,13 @@
 //! Decodes physical key events through a live XKB state, the way a Wayland
-//! client would: locked modifiers, level fallback, layout groups, and keys the
-//! layout remaps to editing actions all follow the keymap.
+//! client would: locked modifiers, level fallback, layout groups, keys the
+//! layout remaps to editing actions, dead keys and Compose all follow the
+//! keymap and the locale's compose table.
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use xkbcommon::xkb;
+use xkbcommon::xkb::compose;
 
 /// What a key produces under the current keyboard state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -13,7 +16,8 @@ pub enum Decoded {
     Backspace,
     Enter,
     Tab,
-    /// Shift, Caps Lock, AltGr, group switches and other state-only keys.
+    /// Shift, Caps Lock, AltGr, group switches and other state-only keys,
+    /// and dead keys or Compose keys that start or continue a sequence.
     Modifier,
     /// Anything else: function, navigation, media keys and unmapped codes.
     Other,
@@ -26,6 +30,8 @@ pub struct KeyDecoder {
     /// Devices holding each key down, so two keyboards sharing a key, or one
     /// unplugged with a key held, keep the state consistent.
     held: HashMap<u16, HashSet<PathBuf>>,
+    /// Dead-key and Compose sequences in progress, as clients track them.
+    compose: Option<compose::State>,
 }
 
 impl KeyDecoder {
@@ -51,7 +57,27 @@ impl KeyDecoder {
         }
         self.state = state;
         self.normalized = normalized;
+        if let Some(compose) = self.compose.as_mut() {
+            compose.reset();
+        }
         true
+    }
+
+    /// Combine dead keys and Compose sequences with this table.
+    pub fn with_compose(mut self, table: &compose::Table) -> Self {
+        self.compose = Some(compose::State::new(table, compose::STATE_NO_FLAGS));
+        self
+    }
+
+    /// The compose table clients load for this session's locale.
+    pub fn locale_compose_table() -> Option<compose::Table> {
+        let locale = ["LC_ALL", "LC_CTYPE", "LANG"]
+            .into_iter()
+            .filter_map(std::env::var_os)
+            .find(|value| !value.is_empty())
+            .unwrap_or_else(|| OsString::from("C"));
+        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        compose::Table::new_from_locale(&context, &locale, compose::COMPILE_NO_FLAGS).ok()
     }
 
     /// The system default keymap, for when the compositor sent none.
@@ -68,15 +94,17 @@ impl KeyDecoder {
             state,
             normalized,
             held: HashMap::new(),
+            compose: None,
         }
     }
 
     /// Classify the key, then apply the event to the state. Press, repeat and
     /// release are all classified with the state from before the event.
     pub fn key(&mut self, device: &Path, code: u16, value: i32) -> Decoded {
-        let decoded = self.classify(code);
+        let mut decoded = self.classify(code);
         match value {
             1 => {
+                decoded = self.compose(code, decoded);
                 let holders = self.held.entry(code).or_default();
                 let first = holders.is_empty();
                 holders.insert(device.to_path_buf());
@@ -113,6 +141,36 @@ impl KeyDecoder {
         }
         self.held.remove(&code);
         self.state.update_key(keycode(code), xkb::KeyDirection::Up);
+    }
+
+    /// Feed a press to the compose state. A key that starts or continues a
+    /// sequence produces no text; the key that completes it produces the
+    /// composed character; a key that cancels it is dropped, as clients do.
+    fn compose(&mut self, code: u16, decoded: Decoded) -> Decoded {
+        let Some(compose) = self.compose.as_mut() else {
+            return decoded;
+        };
+        let sym = self.state.key_get_one_sym(keycode(code));
+        if compose.feed(sym) == compose::FeedResult::Ignored {
+            return decoded;
+        }
+        match compose.status() {
+            compose::Status::Nothing => decoded,
+            compose::Status::Composing => Decoded::Modifier,
+            compose::Status::Composed => {
+                let text = compose.utf8().unwrap_or_default();
+                compose.reset();
+                let mut chars = text.chars();
+                match (chars.next(), chars.next()) {
+                    (Some(ch), None) if !ch.is_control() => Decoded::Text(ch),
+                    _ => Decoded::Other,
+                }
+            }
+            compose::Status::Cancelled => {
+                compose.reset();
+                Decoded::Other
+            }
+        }
     }
 
     fn classify(&self, code: u16) -> Decoded {
@@ -246,6 +304,54 @@ mod tests {
         assert_eq!(tap(&mut decoder, 40), Decoded::Text('ä'));
         assert!(!decoder.replace_keymap("not a keymap"));
         assert_eq!(tap(&mut decoder, 21), Decoded::Text('z'));
+    }
+
+    const COMPOSE: &str = "<dead_acute> <e> : \"é\" eacute\n\
+                           <Multi_key> <apostrophe> <e> : \"é\" eacute\n";
+
+    fn composing(layout: &str, variant: &str, options: &str) -> KeyDecoder {
+        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let table = compose::Table::new_from_buffer(
+            &context,
+            COMPOSE,
+            "C",
+            compose::FORMAT_TEXT_V1,
+            compose::COMPILE_NO_FLAGS,
+        )
+        .unwrap();
+        decoder(layout, variant, options).with_compose(&table)
+    }
+
+    #[test]
+    fn dead_acute_composes_with_the_next_letter() {
+        let mut decoder = composing("us", "intl", "");
+        assert_eq!(tap(&mut decoder, 46), Decoded::Text('c'));
+        assert_eq!(tap(&mut decoder, 40), Decoded::Modifier);
+        assert_eq!(tap(&mut decoder, 18), Decoded::Text('é'));
+        assert_eq!(tap(&mut decoder, 18), Decoded::Text('e'));
+    }
+
+    #[test]
+    fn compose_key_sequence_produces_one_character() {
+        let mut decoder = composing("us", "", "compose:ralt");
+        assert_eq!(tap(&mut decoder, 100), Decoded::Modifier);
+        assert_eq!(tap(&mut decoder, 40), Decoded::Modifier);
+        decoder.key(Path::new(KBD), 42, 1);
+        assert_eq!(
+            tap(&mut decoder, 18),
+            Decoded::Other,
+            "Shift+E is not in the table"
+        );
+        decoder.key(Path::new(KBD), 42, 0);
+        assert_eq!(tap(&mut decoder, 40), Decoded::Text('\''));
+    }
+
+    #[test]
+    fn a_key_outside_the_sequence_cancels_it() {
+        let mut decoder = composing("us", "intl", "");
+        assert_eq!(tap(&mut decoder, 40), Decoded::Modifier);
+        assert_eq!(tap(&mut decoder, 45), Decoded::Other);
+        assert_eq!(tap(&mut decoder, 45), Decoded::Text('x'));
     }
 
     #[test]

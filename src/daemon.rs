@@ -244,6 +244,10 @@ pub async fn run(config: Config) -> Result<()> {
     let mut decoder = KeyDecoder::from_string(injector.keymap_text())
         .or_else(KeyDecoder::system_default)
         .context("No usable XKB keymap for decoding keys")?;
+    match KeyDecoder::locale_compose_table() {
+        Some(table) => decoder = decoder.with_compose(&table),
+        None => tracing::warn!("No compose table for this locale; dead keys will not compose"),
+    }
 
     // Open evdev keyboard stream
     let mut kb_stream = KeyboardStream::new().await?;

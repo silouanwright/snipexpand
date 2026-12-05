@@ -39,7 +39,7 @@ All typing goes through uinput devices inside the guest (`examples/e2e_type.rs
 | Held modifiers | Shift held across a trigger, Ctrl shortcut cancels | Pass |
 | Shift+Space and Caps Lock | Shift+Space ends a trigger, Caps Lock letters, Caps remapped to Backspace | Pass (fixed in SNIPEXPAND-39) |
 | Second layout group | `us,ru` after a group switch | Pass (fixed in SNIPEXPAND-40) |
-| Dead keys and Compose | `us(intl)` dead acute, Compose `' e` | Fail: SNIPEXPAND-41 |
+| Dead keys and Compose | `us(intl)` dead acute, Compose `' e` | Pass (fixed in SNIPEXPAND-41, 2026-12-05) |
 | Key repeat | Held key before a trigger, held key inside or at the end of a trigger | Pass (fixed in SNIPEXPAND-42) |
 | Layout change at runtime | `us` to `de` while the daemon runs, then two expansions | Pass (fixed in SNIPEXPAND-43) |
 | Fast typing | Ten triggers at 5 ms per key | Pass (fixed in SNIPEXPAND-44, 2026-12-05) |
@@ -59,6 +59,16 @@ characters reached the screen. When a text key is held past that delay, the
 daemon restarts its buffer from one copy of the held character and drops a
 pending expansion. A trigger therefore cannot fire on text that repeat has
 changed, and the next word still starts after a non-boundary character.
+
+### Dead keys and Compose
+
+Key presses also go through an `xkb::compose` state built from the compose
+table for the daemon's locale (`LC_ALL`, `LC_CTYPE`, then `LANG`), as clients
+do. A dead key or Compose key adds nothing to the buffer, the key that
+completes a sequence adds the composed character, and a key that cancels a
+sequence clears the buffer. A locale without a compose table logs a warning
+and leaves dead keys uncomposed. Sequences that compose to more than one
+character are not matched.
 
 ### Keys typed during an expansion
 
