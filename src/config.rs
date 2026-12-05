@@ -1087,6 +1087,9 @@ fn yaml_files(dir: &Path) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     for entry in std::fs::read_dir(dir).with_context(|| format!("read {}", dir.display()))? {
         let entry = entry?;
+        if entry.file_name().to_string_lossy().starts_with('.') {
+            continue;
+        }
         let path = entry.path();
         if path.is_dir() {
             files.extend(yaml_files(&path)?);
@@ -1200,6 +1203,25 @@ matches:
         assert_eq!(config.matches[0].label.as_deref(), Some("Email address"));
         assert_eq!(config.matches[0].search_terms, ["email", "contact"]);
         assert_eq!(config.matches[1].vars[0].name, "today");
+    }
+
+    #[test]
+    fn skips_hidden_match_files_and_folders() {
+        let dir = TempDir::new().unwrap();
+        write(
+            &dir.path().join("match/input.yml"),
+            "matches:\n  - trigger: ';a'\n    replace: 'x'\n",
+        );
+        let match_dir = dir.path().join("match");
+        std::fs::write(
+            match_dir.join("._input.yml"),
+            [0x00, 0x05, 0x16, 0x07, 0xff, 0xfe],
+        )
+        .unwrap();
+        write(&match_dir.join(".hidden/extra.yml"), "not: [valid");
+        let config = Config::load_dir(dir.path()).unwrap();
+        assert_eq!(config.matches.len(), 1);
+        assert_eq!(config.matches[0].triggers, [";a"]);
     }
 
     #[test]
