@@ -5,7 +5,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::fd::AsFd;
 use std::sync::mpsc;
 use std::sync::{
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc,
 };
 use std::thread;
@@ -148,6 +148,10 @@ enum InjectionCmd {
         code: u16,
         value: i32,
     },
+    Forward {
+        code: u16,
+        value: i32,
+    },
     Text {
         text: String,
         compose_non_bmp: bool,
@@ -177,6 +181,7 @@ pub struct Injector {
     keymap_text: String,
     repeat_delay: Option<std::time::Duration>,
     delay_ms: Arc<AtomicU64>,
+    paced: Arc<AtomicBool>,
     settle_ms: AtomicU64,
     compose_delay_ms: AtomicU64,
     compose_settle_ms: AtomicU64,
@@ -241,6 +246,8 @@ impl Injector {
 
         // Thread 2: selected virtual keyboard transport for injection.
         let thread_delay_ms = Arc::clone(&injection_delay_ms);
+        let paced = Arc::new(AtomicBool::new(false));
+        let thread_paced = Arc::clone(&paced);
         let injection_keymap = keymap.text.clone();
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         thread::Builder::new()
@@ -249,6 +256,7 @@ impl Injector {
                 if let Err(e) = injection_thread(
                     cmd_rx,
                     thread_delay_ms,
+                    thread_paced,
                     backend,
                     enable_input_method,
                     &injection_keymap,
@@ -284,6 +292,7 @@ impl Injector {
             keymap_text: keymap.text,
             repeat_delay: repeat_delay(keymap.repeat),
             delay_ms: injection_delay_ms,
+            paced,
             settle_ms: AtomicU64::new(settle_ms),
             compose_delay_ms: AtomicU64::new(compose_timing.delay_ms),
             compose_settle_ms: AtomicU64::new(compose_timing.settle_ms),
@@ -345,6 +354,22 @@ impl Injector {
             let _ = self.tx.send(InjectionCmd::Key { code: 14, value: 1 }); // press
             let _ = self.tx.send(InjectionCmd::Key { code: 14, value: 0 }); // release
         }
+    }
+
+    /// While keys are held back, typed keys and replayed keys arrive in
+    /// bursts, and clients drop some of them unless each key is paced.
+    pub fn set_paced(&self, paced: bool) {
+        self.paced.store(paced, Ordering::Relaxed);
+    }
+
+    /// The configured pause before an injection's first key.
+    pub fn settle(&self) {
+        sleep_ms(self.settle_ms.load(Ordering::Relaxed));
+    }
+
+    /// Replay a physical key the daemon held back during an expansion.
+    pub fn forward_key(&self, code: u16, value: i32) {
+        let _ = self.tx.send(InjectionCmd::Forward { code, value });
     }
 
     pub fn cursor_left(&self, count: usize) {
@@ -556,6 +581,11 @@ fn cursor_move(text: &str, chars_after: usize) -> CursorMove {
 trait KeyboardTransport {
     fn send_key(&mut self, code: u16, value: i32) -> Result<()>;
 
+    /// Send a physical key as it was typed, modifiers included.
+    fn forward_key(&mut self, code: u16, value: i32) -> Result<()> {
+        self.send_key(code, value)
+    }
+
     fn send_text(
         &mut self,
         _text: &str,
@@ -710,6 +740,9 @@ struct WaylandKeyboard {
     shift_mask: u32,
     control_mask: u32,
     altgr_mask: u32,
+    /// Modifier state for replayed physical keys, which may include Ctrl,
+    /// Alt, Super and locks that `send_key` does not track.
+    forward_state: xkb::State,
 }
 
 struct InputMethodClient {
@@ -880,6 +913,7 @@ impl WaylandKeyboard {
             shift_mask: modifier_mask(xkb::MOD_NAME_SHIFT),
             control_mask: modifier_mask(xkb::MOD_NAME_CTRL),
             altgr_mask: modifier_mask(xkb::MOD_NAME_ISO_LEVEL3_SHIFT),
+            forward_state: xkb::State::new(&parsed),
         })
     }
 
@@ -1059,6 +1093,29 @@ impl KeyboardTransport for WaylandKeyboard {
         let elapsed = self.started.elapsed().as_millis() as u32;
         self.keyboard.key(elapsed, code as u32, state.into());
         self.connection.flush().context("flush Wayland key event")
+    }
+
+    fn forward_key(&mut self, code: u16, value: i32) -> Result<()> {
+        let (direction, state) = if value == 0 {
+            (xkb::KeyDirection::Up, wl_keyboard::KeyState::Released)
+        } else {
+            (xkb::KeyDirection::Down, wl_keyboard::KeyState::Pressed)
+        };
+        let changed = self
+            .forward_state
+            .update_key(xkb::Keycode::new(u32::from(code) + 8), direction);
+        self.send_keyboard_key(code, state);
+        if changed != 0 {
+            let mods = &self.forward_state;
+            self.depressed_modifiers = mods.serialize_mods(xkb::STATE_MODS_DEPRESSED);
+            self.keyboard.modifiers(
+                self.depressed_modifiers,
+                mods.serialize_mods(xkb::STATE_MODS_LATCHED),
+                mods.serialize_mods(xkb::STATE_MODS_LOCKED),
+                mods.serialize_layout(xkb::STATE_LAYOUT_EFFECTIVE),
+            );
+        }
+        self.connection.flush().context("flush forwarded key event")
     }
 
     fn send_text(
@@ -1392,9 +1449,23 @@ impl Dispatch<ZwpInputMethodV2, ()> for InputMethodState {
     }
 }
 
+/// Pause after each key while keys are held back. With none, Firefox lost
+/// keys in the `fast-typing-5ms` VM case.
+const PACED_DELAY_MS: u64 = 2;
+
+fn key_delay_ms(delay_ms: &AtomicU64, paced: &AtomicBool) -> u64 {
+    let delay = delay_ms.load(Ordering::Relaxed);
+    if paced.load(Ordering::Relaxed) {
+        delay.max(PACED_DELAY_MS)
+    } else {
+        delay
+    }
+}
+
 fn injection_thread(
     cmd_rx: mpsc::Receiver<InjectionCmd>,
     delay_ms: Arc<AtomicU64>,
+    paced: Arc<AtomicBool>,
     requested: InjectionBackend,
     enable_input_method: bool,
     keymap: &str,
@@ -1460,7 +1531,7 @@ fn injection_thread(
                 let result = keyboard
                     .send_text(
                         &text,
-                        delay_ms.load(Ordering::Relaxed),
+                        key_delay_ms(&delay_ms, &paced),
                         compose_non_bmp,
                         compose_timing,
                     )
@@ -1503,12 +1574,22 @@ fn injection_thread(
                 }
                 let _ = done.send(());
             }
-            InjectionCmd::Key { code, value } => {
-                if let Err(e) = keyboard.send_key(code, value) {
+            InjectionCmd::Key { code, value } | InjectionCmd::Forward { code, value } => {
+                let forward = matches!(command, InjectionCmd::Forward { .. });
+                let result = if forward {
+                    keyboard.forward_key(code, value)
+                } else {
+                    keyboard.send_key(code, value)
+                };
+                if let Err(e) = result {
                     tracing::error!("{name} injection error: {e}");
                 }
                 if value == 0 {
-                    let base_delay = delay_ms.load(Ordering::Relaxed);
+                    let base_delay = if forward {
+                        delay_ms.load(Ordering::Relaxed).max(PACED_DELAY_MS)
+                    } else {
+                        key_delay_ms(&delay_ms, &paced)
+                    };
                     let delay = if matches!(code, 42 | 54 | 100) && base_delay > 0 {
                         base_delay + 1
                     } else {

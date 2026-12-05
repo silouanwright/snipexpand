@@ -64,7 +64,7 @@ CASES = [
          keys=keys('z', 'q', 'h45:1200', 'space'), expect_re='^zqx{3,} $'),
     dict(name='held-key-then-trigger', layout='us',
          keys=keys('h30:1200', 'space', 'z', 'q', 'x', 'space'), expect_re='^a{3,} us-ok$'),
-    dict(name='fast-typing-5ms', layout='us', keys='t5 ' + ' '.join([US_TRIGGER] * 10), expect='us-ok' * 10, known='SNIPEXPAND-44'),
+    dict(name='fast-typing-5ms', layout='us', keys='t5 ' + ' '.join([US_TRIGGER] * 10), expect='us-ok' * 10),
     dict(name='shift-on-second-keyboard', layout='us',
          keys=keys('d1', '+42', 'd0', 'x', 'q', 'z', 'd1', '-42', 'd0', 'space'), expect='shift-ok'),
     dict(name='unplug-with-shift-held', layout='us',

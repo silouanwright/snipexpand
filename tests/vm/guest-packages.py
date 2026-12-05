@@ -14,6 +14,13 @@ spec.loader.exec_module(guest)
 guest.require_guest()
 guest.session_environment()
 os.environ.setdefault('OMARCHY_PATH', '/usr/share/omarchy')
+# The desktop shell can start after SSH does, more so on a busy host.
+deadline = time.monotonic() + 60
+while True:
+    reply = sp.run(['omarchy-shell', 'idle', 'status'], capture_output=True, timeout=5)
+    if reply.returncode == 0 or time.monotonic() > deadline:
+        break
+    time.sleep(1)
 # Package downloads can exceed the guest's idle-lock timeout. Keep this
 # disposable session awake until Oligarchy destroys it; never touch the host.
 idle = json.loads(sp.check_output(['omarchy-shell', 'idle', 'status'], timeout=5))

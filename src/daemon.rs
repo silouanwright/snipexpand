@@ -10,7 +10,7 @@ use crate::expander::Expander;
 use crate::fcitx5::DirectCommitResult;
 use crate::injector::{ComposeTiming, Injector, InjectorOptions, KeymapWatcher, SeatUpdate};
 use crate::ipc::{IpcCmd, IpcServer};
-use crate::keyboard::{KeyEvent, KeyboardEvent, KeyboardStream};
+use crate::keyboard::{KeyEvent, KeyHold, KeyboardEvent, KeyboardStream};
 use std::time::{Duration, Instant};
 
 // evdev KEY codes (Linux input-event-codes.h)
@@ -124,6 +124,9 @@ struct InputState {
     undo: Option<Undo>,
     pending_undo: Option<Undo>,
     pending_expansion: Option<PendingExpansion>,
+    /// Wait before replaying held-back keys: the first key the seat gets from
+    /// the editing keyboard right after the text keyboards can be dropped.
+    settle_before_replay: bool,
     active_profile: Option<usize>,
     profile_initialized: bool,
     last_profile_check: Option<std::time::Instant>,
@@ -325,6 +328,7 @@ pub async fn run(config: Config) -> Result<()> {
     };
     let mut seat = SeatKeymap::new(&injector);
     let mut enabled = true;
+    let hold = kb_stream.hold();
 
     tracing::info!("SnipExpand daemon ready");
 
@@ -332,7 +336,17 @@ pub async fn run(config: Config) -> Result<()> {
         tokio::select! {
             event = kb_stream.next_event() => {
                 match event {
-                    Some(KeyboardEvent::Key(ev)) => {
+                    Some(KeyboardEvent::Key(ev)) => 'key: {
+                        if ev.held_back {
+                            // Clients repeat held keys themselves.
+                            if ev.value != 2 {
+                                if std::mem::take(&mut input.settle_before_replay) {
+                                    injector.settle();
+                                }
+                                injector.forward_key(ev.code, ev.value);
+                            }
+                            hold.replayed();
+                        }
                         seat.refresh(&ev, &mut decoder, &mut input);
                         let decoded = decoder.key(&ev.device, ev.code, ev.value);
                         if MODIFIER_KEYS.contains(&ev.code) {
@@ -342,11 +356,11 @@ pub async fn run(config: Config) -> Result<()> {
                             } else if ev.value == 0 {
                                 complete_pending_expansion(&injector, &config, &mut input, ev.code);
                             }
-                            continue;
+                            break 'key;
                         }
                         if !enabled {
                             cancel_input_context(&mut expander, &mut input);
-                            continue;
+                            break 'key;
                         }
                         refresh_app_profile(&config, &mut expander, &injector, &mut input);
                         if let Some(text) = input.repeated_text(&ev, decoded, Instant::now()) {
@@ -356,6 +370,7 @@ pub async fn run(config: Config) -> Result<()> {
                             _ if ev.value == 0 && decoded == Decoded::Backspace => {
                                 if let Some(previous) = input.pending_undo.take() {
                                     complete_undo(&injector, &mut expander, previous);
+                                    input.settle_before_replay = true;
                                 }
                             }
                             _ if ev.value == 2 && decoded == Decoded::Backspace => {
@@ -382,6 +397,7 @@ pub async fn run(config: Config) -> Result<()> {
                         break;
                     }
                 }
+                update_key_hold(&hold, &injector, &mut input);
             }
 
             Some(_) = watch_rx.recv() => {
@@ -495,6 +511,23 @@ pub async fn run(config: Config) -> Result<()> {
     drop(kb_stream);
     tracing::info!("SnipExpand daemon stopped");
     Ok(())
+}
+
+/// Keys typed while an expansion or undo is pending or being injected would
+/// land inside it, so they are held back from the compositor and replayed in
+/// order. The hold ends once every held-back key has been replayed.
+fn update_key_hold(hold: &KeyHold, injector: &Injector, input: &mut InputState) {
+    if input.pending_expansion.is_some() || input.pending_undo.is_some() {
+        hold.hold();
+        injector.set_paced(true);
+    } else if hold.active() && hold.unreplayed() == 0 {
+        if let Err(error) = injector.flush() {
+            tracing::warn!("Could not finish replaying held-back keys: {error}");
+        }
+        hold.release();
+        input.settle_before_replay = false;
+        injector.set_paced(hold.active());
+    }
 }
 
 fn is_config_change(kind: &notify::EventKind) -> bool {
@@ -611,6 +644,7 @@ fn complete_pending_expansion(
         pending.expansion.text.len()
     );
     input.undo = inject_expansion(injector, config, pending.expansion);
+    input.settle_before_replay = true;
 }
 
 fn complete_undo(injector: &Injector, expander: &mut Expander, previous: Undo) {
@@ -1407,6 +1441,7 @@ mod tests {
             device: std::path::PathBuf::from("/dev/input/event1"),
             code,
             value,
+            held_back: false,
         }
     }
 

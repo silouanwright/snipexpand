@@ -42,7 +42,7 @@ All typing goes through uinput devices inside the guest (`examples/e2e_type.rs
 | Dead keys and Compose | `us(intl)` dead acute, Compose `' e` | Fail: SNIPEXPAND-41 |
 | Key repeat | Held key before a trigger, held key inside or at the end of a trigger | Pass (fixed in SNIPEXPAND-42) |
 | Layout change at runtime | `us` to `de` while the daemon runs, then two expansions | Pass (fixed in SNIPEXPAND-43) |
-| Fast typing | Ten triggers at 5 ms per key | Fail: SNIPEXPAND-44 |
+| Fast typing | Ten triggers at 5 ms per key | Pass (fixed in SNIPEXPAND-44, 2026-12-05) |
 | Multiple keyboards and hotplug | Shift on a second keyboard; unplug with Shift held | Pass |
 | Suspend and resume | `rtcwake -m freeze` | Not run: the guest never woke |
 
@@ -59,6 +59,23 @@ characters reached the screen. When a text key is held past that delay, the
 daemon restarts its buffer from one copy of the held character and drops a
 pending expansion. A trigger therefore cannot fire on text that repeat has
 changed, and the next word still starts after a non-boundary character.
+
+### Keys typed during an expansion
+
+From the moment a trigger matches until its expansion (or an undo) is typed,
+the daemon grabs the physical keyboards (`EVIOCGRAB`), so new keys reach only
+the daemon. It decodes them as usual and replays them in order through the
+virtual keyboard, then releases the grab. A keyboard is grabbed only when the
+compositor has none of its keys down, and released only when none of the keys
+pressed during the grab are still down, nothing is left unread, and every
+held-back key has been replayed. Otherwise libinput would treat a key as stuck,
+or a later key could overtake a held-back one.
+
+While keys are held back, the daemon waits at least 2 ms after each key it
+types or replays, and pauses once (`injection_settle_ms`) before replaying the
+first key after an expansion. Without that pacing, Firefox dropped keys in the
+`fast-typing-5ms` case when the fixture's `wayland_injection_delay_ms: 0` was
+used: 0 of 3 runs passed, against 6 of 6 with it.
 
 ### Keymap changes and the startup keymap
 

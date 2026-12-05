@@ -50,6 +50,10 @@ journalctl --user -u snipexpand -f
   required by a `$|$` cursor marker.
 - Wayland uses the active layout for editing keys and separate modifier-free
   text keyboards for configured replacement characters.
+- From a trigger match until its injection finishes, physical keyboards are
+  grabbed (`KeyHold` in `src/keyboard.rs`) and keys typed meanwhile are
+  replayed in order through the virtual keyboard. Release only after every
+  held-back key has been replayed; see `docs/testing/keyboard-input.md`.
 - Persistent text keyboards must use only ordinary unmodified letter keycodes.
   Function, navigation, and media ranges can activate compositor bindings even
   when a custom XKB keymap translates them into text.
