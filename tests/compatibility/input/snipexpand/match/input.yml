@@ -18,3 +18,11 @@ matches:
     replace: "dead-ok"
   - trigger: "abc"
     replace: "repeat-fired"
+  - trigger: "sft"
+    replace: "Line 1\nLine 2"
+    newline_mode: shift_enter
+  - trigger: "ent"
+    replace: "Line 1\nLine 2"
+    newline_mode: enter
+  - trigger: "emo"
+    replace: "ok 😁"

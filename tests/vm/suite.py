@@ -7,7 +7,7 @@ import time
 BUILD = [['cargo', 'build', '--locked', '--release', '--bin', 'snipexpand'],
          ['cargo', 'build', '--locked', '--example', 'e2e_type']]
 PAYLOAD = ['target/release/snipexpand', 'target/debug/examples/e2e_type',
-           'tests/compatibility', 'contrib/71-snipexpand-keyboard.rules', 'tests/vm/guest-campaign.py', 'tests/vm/guest-input.py', 'tests/vm/guest-packages.py']
+           'tests/compatibility', 'contrib/71-snipexpand-keyboard.rules', 'contrib/71-snipexpand-uinput.rules', 'tests/vm/guest-campaign.py', 'tests/vm/guest-input.py', 'tests/vm/guest-packages.py']
 
 
 def application_result(output):

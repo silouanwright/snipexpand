@@ -19,9 +19,9 @@ guest = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(guest)
 
 # Evdev keycodes, named by their US QWERTY position.
-K = dict(q=16, w=17, e=18, r=19, t=20, y=21, a=30, s=31, d=32, f=33, z=44, x=45, c=46, b=48,
-         one=2, two=3, semicolon=39, apostrophe=40, space=57, shift=42, ralt=100, lalt=56,
-         caps=58, backspace=14)
+K = dict(q=16, w=17, e=18, r=19, t=20, y=21, o=24, a=30, s=31, d=32, f=33, z=44, x=45, c=46, b=48,
+         n=49, m=50, one=2, two=3, semicolon=39, apostrophe=40, space=57, shift=42, ralt=100, lalt=56,
+         caps=58, backspace=14, f8=66, f9=67)
 
 
 def keys(*names):
@@ -75,6 +75,16 @@ CASES = [
     # until a physical key is used again.
     dict(name='layout-change-then-two-expansions', layout='us', runtime_layout='de',
          keys=keys('z', 'y', 'apostrophe', 'space', 'z', 'y', 'apostrophe', 'space'), expect='de-okde-ok'),
+    # Issue #1 (newline_mode: shift_enter vs enter) and Issue #3 (uinput emoji compose).
+    dict(name='shift-enter-wayland', layout='us', keys=keys('s', 'f', 't', 'space'),
+         expect='Line 1\nLine 2', expect_enter_shift=True),
+    dict(name='enter-default-no-shift', layout='us', keys=keys('e', 'n', 't', 'space'),
+         expect='Line 1\nLine 2', expect_enter_shift=False),
+    dict(name='shift-enter-uinput', layout='us', config_overrides={'injection_backend': 'uinput'},
+         keys=keys('s', 'f', 't', 'space'), expect='Line 1\nLine 2', expect_enter_shift=True),
+    dict(name='uinput-emoji-compose', layout='us',
+         config_overrides={'injection_backend': 'uinput', 'non_bmp_input': 'compose'},
+         keys=keys('e', 'm', 'o', 'space'), expect='ok 😁'),
     # Opt-in: on the desktop-20261023-v1 image, s2idle never woke and the guest stopped responding.
     dict(name='suspend-resume', layout='us', suspend=True, optional=True,
          keys='w9000 ' + US_TRIGGER, expect='us-ok'),
@@ -124,6 +134,24 @@ def main():
 
     config = out / 'config'
     shutil.copytree(repo / 'tests/compatibility/input', config)
+    config_file = config / 'snipexpand/config.yml'
+    base_config_text = config_file.read_text()
+
+    def write_case_config(overrides):
+        lines = base_config_text.splitlines()
+        remaining = dict(overrides or {})
+        updated = []
+        for line in lines:
+            key, sep, _ = line.partition(':')
+            stripped = key.strip()
+            if sep and stripped in remaining:
+                updated.append(f'{stripped}: {remaining.pop(stripped)}')
+            else:
+                updated.append(line)
+        for key, value in remaining.items():
+            updated.append(f'{key}: {value}')
+        config_file.write_text('\n'.join(updated) + '\n')
+
     cache = Path(tempfile.mkdtemp(prefix='sx-input-'))
     env = os.environ.copy()
     env.update(XDG_CONFIG_HOME=str(config), RUST_LOG='snipexpand::daemon=debug,snipexpand::keyboard=debug',
@@ -220,12 +248,15 @@ def main():
                 if state('activewindow').get('address') != target['address']:
                     raise RuntimeError('Guest focus changed before input')
                 stop(daemon)
+                write_case_config(case.get('config_overrides'))
                 set_layout(case['layout'], case.get('variant', ''), case.get('options', ''))
                 log_start = (out / 'daemon.log').stat().st_size
                 daemon = start_daemon()
                 if case.get('runtime_layout'):
                     set_layout(case['runtime_layout'])
                     time.sleep(1)
+                if 'expect_enter_shift' in case:
+                    drive('--keys', str(K['f9']))
                 drive('--keys', case['keys'], during=suspend if case.get('suspend') else None)
                 time.sleep(args.pause / 1000)
                 if daemon.poll() is not None:
@@ -247,6 +278,18 @@ def main():
                 else:
                     passed = re.fullmatch(case['expect_re'], actual) is not None
                     record['expected_pattern'] = case['expect_re']
+                if 'expect_enter_shift' in case:
+                    sp.run(['wl-copy', '--clear'], check=True, timeout=5)
+                    drive('--keys', '66 +29 46 -29')
+                    raw_events = sp.check_output(['wl-paste', '--no-newline'], timeout=5).decode(errors='replace')
+                    events = json.loads(raw_events)
+                    enter_downs = [e for e in events if e.get('type') == 'keydown' and e.get('key') == 'Enter']
+                    shift_flags = [bool(e.get('shiftKey')) for e in enter_downs]
+                    record['enter_shift_keys'] = shift_flags
+                    record['expected_enter_shift'] = case['expect_enter_shift']
+                    passed = passed and len(shift_flags) >= 1 and all(
+                        flag == case['expect_enter_shift'] for flag in shift_flags
+                    )
                 record.update(actual=actual, passed=passed)
             except Exception as error:
                 record.update(passed=False, error=str(error))
@@ -257,6 +300,32 @@ def main():
                 record['status'] = 'known-failure' if case.get('known') and 'error' not in record else 'fail'
             result['cases'].append(record)
             print(json.dumps(record, ensure_ascii=False), flush=True)
+        # Verify doctor --json inside a real live Wayland session (Issue #4).
+        write_case_config(None)
+        doc_proc = sp.run(
+            [str(repo / 'target/release/snipexpand'), 'doctor', '--json'],
+            env=env, capture_output=True, text=True, timeout=15,
+        )
+        try:
+            doc_report = json.loads(doc_proc.stdout)
+            result['doctor'] = doc_report
+            by_id = {c['id']: c for c in doc_report.get('checks', [])}
+            vk_ok = by_id.get('wayland_virtual_keyboard', {}).get('ok') is True
+            uinput_opt = by_id.get('uinput_writable', {}).get('optional') is True
+            doc_passed = vk_ok and uinput_opt
+            doc_record = {
+                'name': 'doctor-wayland-guest',
+                'passed': doc_passed,
+                'status': 'pass' if doc_passed else 'fail',
+                'wayland_virtual_keyboard': by_id.get('wayland_virtual_keyboard'),
+                'uinput_writable': by_id.get('uinput_writable'),
+                'wtype': by_id.get('wtype'),
+            }
+        except Exception as error:
+            doc_record = {'name': 'doctor-wayland-guest', 'passed': False, 'status': 'fail',
+                          'error': f'{error}; stdout={doc_proc.stdout!r}; stderr={doc_proc.stderr!r}'}
+        result['cases'].append(doc_record)
+        print(json.dumps(doc_record, ensure_ascii=False), flush=True)
         result['passed'] = all(c['status'] in ('pass', 'known-failure') for c in result['cases'])
     except Exception as error:
         result.update(passed=False, error=str(error))
