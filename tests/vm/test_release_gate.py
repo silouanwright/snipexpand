@@ -110,6 +110,39 @@ class GateTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 gate.clean_commit()
 
+    def test_symlinked_target_allowed_but_traversal_rejected(self):
+        import shutil
+        with tempfile.TemporaryDirectory() as cache_dir:
+            ext_target = Path(cache_dir) / 'target'
+            shutil.move(str(self.root / 'target'), str(ext_target))
+            (self.root / 'target').symlink_to(ext_target)
+            evidence, _ = gate.validate_result([self.result], self.commit)
+            self.assertEqual(evidence, self.root)
+            self.manifest['sha256']['../escape'] = '0' * 64
+            self.save_manifest()
+            with self.assertRaises(ValueError):
+                gate.validate_result([self.result], self.commit)
+
+    def test_verify_status_uses_plural_statuses_endpoint(self):
+        import io
+        statuses = [{'id': 7, 'context': gate.CONTEXT, 'state': 'success',
+                     'creator': {'login': 'owner'}, 'description': gate.PREFIX + 'd' * 64}]
+        seen = {}
+        def fake_urlopen(request, timeout=30):
+            seen['url'] = request.full_url
+            return io.StringIO(json.dumps(statuses))
+        with patch.dict(gate.os.environ, {
+            'GITHUB_REPOSITORY': 'owner/snipexpand',
+            'GITHUB_SHA': self.commit,
+            'GH_TOKEN': 'tok',
+            'VM_GATE_ACTOR': '',
+        }), patch.object(gate.urllib.request, 'urlopen', side_effect=fake_urlopen):
+            gate.verify_status(SimpleNamespace())
+        self.assertEqual(
+            seen['url'],
+            f'https://api.github.com/repos/owner/snipexpand/commits/{self.commit}/statuses?per_page=100',
+        )
+
 
 if __name__ == '__main__':
     unittest.main()

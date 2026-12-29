@@ -59,8 +59,14 @@ def validate_result(results, commit):
     if not required_payload.issubset(manifest.get('sha256', {})) or not manifest.get('harness_sha256'):
         raise ValueError('Incomplete source or harness provenance')
     for relative, expected in manifest['sha256'].items():
-        path = (ROOT / relative).resolve()
-        if not path.is_relative_to(ROOT) or digest(path) != expected:
+        rel = Path(relative)
+        if rel.is_absolute() or '..' in rel.parts:
+            raise ValueError('Payload changed since testing: ' + relative)
+        path = (ROOT / rel).resolve()
+        # Allow a shared build-cache symlink at target/ (for example mbx) while
+        # still rejecting traversal or arbitrary symlinks outside the checkout.
+        in_symlinked_target = rel.parts[:1] == ('target',) and (ROOT / 'target').is_symlink()
+        if (not in_symlinked_target and not path.is_relative_to(ROOT)) or digest(path) != expected:
             raise ValueError('Payload changed since testing: ' + relative)
     for filename, expected in manifest['harness_sha256'].items():
         if digest(filename) != expected:
@@ -142,12 +148,15 @@ def publish(args):
 def verify_status(args):
     repository, commit = os.environ['GITHUB_REPOSITORY'], os.environ['GITHUB_SHA']
     actor = os.environ.get('VM_GATE_ACTOR') or repository.split('/')[0]
-    url = f'https://api.github.com/repos/{repository}/commits/{commit}/status?per_page=100'
+    # Query the plural /statuses endpoint because GitHub's combined /status
+    # endpoint omits creator.login (returns null), which check_status requires.
+    url = f'https://api.github.com/repos/{repository}/commits/{commit}/statuses?per_page=100'
     request = urllib.request.Request(url, headers={
         'Authorization': 'Bearer ' + os.environ['GH_TOKEN'],
         'Accept': 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28'})
     with urllib.request.urlopen(request, timeout=30) as response:
-        data = json.load(response)
+        statuses = json.load(response)
+    data = {'sha': commit, 'statuses': statuses}
     check_status(data, commit, actor)
     print(f'Graphical release gate passed for {commit}')
 
