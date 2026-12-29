@@ -84,6 +84,7 @@ CASES = [
          keys=keys('s', 'f', 't', 'space'), expect='Line 1\nLine 2', expect_enter_shift=True),
     dict(name='uinput-emoji-compose', layout='us',
          config_overrides={'injection_backend': 'uinput', 'non_bmp_input': 'compose'},
+         mask_wtype=True,
          keys=keys('e', 'm', 'o', 'space'), expect='ok 😁'),
     # Opt-in: on the desktop-20261023-v1 image, s2idle never woke and the guest stopped responding.
     dict(name='suspend-resume', layout='us', suspend=True, optional=True,
@@ -174,10 +175,23 @@ def main():
             os.killpg(process.pid, signal.SIGKILL)
             process.wait(timeout=5)
 
-    def start_daemon():
-        dlog.write(f'\n=== daemon start {time.time()} ===\n'.encode())
+    base_path = env.get('PATH', '')
+    masked_bin = out / 'masked-wtype-bin'
+    masked_bin.mkdir()
+    wtype_shim = masked_bin / 'wtype'
+    wtype_shim.write_text(
+        '#!/bin/sh\n'
+        'echo "Compositor does not support the virtual keyboard protocol" >&2\n'
+        'exit 1\n'
+    )
+    wtype_shim.chmod(0o755)
+
+    def start_daemon(mask_wtype=False):
+        dlog.write(f'\n=== daemon start {time.time()} mask_wtype={mask_wtype} ===\n'.encode())
         dlog.flush()
-        process = sp.Popen([str(repo / 'target/release/snipexpand')], env=env, stdout=dlog,
+        run_env = env.copy()
+        run_env['PATH'] = f'{masked_bin}:{base_path}' if mask_wtype else base_path
+        process = sp.Popen([str(repo / 'target/release/snipexpand')], env=run_env, stdout=dlog,
                            stderr=sp.STDOUT, start_new_session=True)
         time.sleep(1.5)
         if process.poll() is not None:
@@ -251,7 +265,7 @@ def main():
                 write_case_config(case.get('config_overrides'))
                 set_layout(case['layout'], case.get('variant', ''), case.get('options', ''))
                 log_start = (out / 'daemon.log').stat().st_size
-                daemon = start_daemon()
+                daemon = start_daemon(mask_wtype=bool(case.get('mask_wtype')))
                 if case.get('runtime_layout'):
                     set_layout(case['runtime_layout'])
                     time.sleep(1)
