@@ -33,6 +33,14 @@ pub enum NonBmpInput {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NewlineMode {
+    #[default]
+    Enter,
+    ShiftEnter,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum FcitxSensitiveHint {
     #[default]
@@ -96,6 +104,9 @@ pub struct Settings {
     pub snippet_groups: Vec<crate::groups::Group>,
     #[serde(default = "default_true")]
     pub undo_enabled: bool,
+    /// How `\n` characters in replacements are typed (`enter` or `shift_enter`).
+    #[serde(default)]
+    pub newline_mode: NewlineMode,
 }
 
 impl Default for Settings {
@@ -118,6 +129,7 @@ impl Default for Settings {
             app_profiles: Vec::new(),
             snippet_groups: Vec::new(),
             undo_enabled: true,
+            newline_mode: NewlineMode::Enter,
         }
     }
 }
@@ -250,6 +262,8 @@ pub struct AppProfile {
     pub non_bmp_input: Option<NonBmpInput>,
     #[serde(default)]
     pub fcitx_sensitive_hint: Option<FcitxSensitiveHint>,
+    #[serde(default)]
+    pub newline_mode: Option<NewlineMode>,
 }
 
 impl AppProfile {
@@ -353,6 +367,7 @@ pub struct Match {
     pub right_word: bool,
     pub propagate_case: bool,
     pub uppercase_style: UppercaseStyle,
+    pub newline_mode: Option<NewlineMode>,
     pub source: PathBuf,
 }
 
@@ -528,6 +543,8 @@ struct MatchDefinition {
     propagate_case: bool,
     #[serde(default, skip_serializing_if = "is_default_uppercase_style")]
     uppercase_style: UppercaseStyle,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    newline_mode: Option<NewlineMode>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -636,6 +653,7 @@ impl Config {
                 right_word: definition.right_word,
                 propagate_case: definition.propagate_case,
                 uppercase_style: definition.uppercase_style,
+                newline_mode: definition.newline_mode,
                 source: path.to_path_buf(),
             });
         }
@@ -953,6 +971,7 @@ impl Config {
             right_word: false,
             propagate_case: false,
             uppercase_style: UppercaseStyle::Uppercase,
+            newline_mode: None,
         });
         save_generated(&path, &file)
     }
@@ -1608,6 +1627,7 @@ matches:
                 right_word: false,
                 propagate_case: false,
                 uppercase_style: UppercaseStyle::Uppercase,
+                newline_mode: None,
             }],
         };
         save_generated(&path, &file).unwrap();
@@ -1628,5 +1648,32 @@ matches:
             Some("New label")
         );
         assert_eq!(updated_label(Some(""), Some("Existing".into())), None);
+    }
+
+    #[test]
+    fn newline_mode_parses_in_settings_profiles_and_matches() {
+        let dir = TempDir::new().unwrap();
+        write(
+            &dir.path().join("config.yml"),
+            "newline_mode: shift_enter\napp_profiles:\n  - name: Mail\n    filter: { class: thunderbird }\n    newline_mode: enter\n",
+        );
+        write(
+            &dir.path().join("match/mail.yml"),
+            "matches:\n  - trigger: ';sig'\n    replace: \"Kind regards,\\nJohn\"\n    newline_mode: shift_enter\n  - trigger: ';plain'\n    replace: \"a\\nb\"\n",
+        );
+        let config = Config::load_dir(dir.path()).unwrap();
+        assert_eq!(config.settings.newline_mode, NewlineMode::ShiftEnter);
+        assert_eq!(
+            config.settings.app_profiles[0].newline_mode,
+            Some(NewlineMode::Enter)
+        );
+        assert_eq!(
+            config.matches[0].newline_mode,
+            Some(NewlineMode::ShiftEnter)
+        );
+        assert_eq!(config.matches[1].newline_mode, None);
+
+        write(&dir.path().join("config.yml"), "newline_mode: ctrl_enter\n");
+        assert!(Config::load_dir(dir.path()).is_err());
     }
 }

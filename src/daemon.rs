@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use tokio::io::AsyncWriteExt;
 use tokio::signal::unix::{signal, SignalKind};
 
-use crate::config::{Config, FcitxSensitiveHint, NonBmpInput};
+use crate::config::{Config, FcitxSensitiveHint, NewlineMode, NonBmpInput};
 use crate::decoder::{Decoded, KeyDecoder};
 use crate::expander::Expander;
 use crate::fcitx5::DirectCommitResult;
@@ -663,15 +663,45 @@ fn complete_undo(injector: &Injector, expander: &mut Expander, previous: Undo) {
     tracing::info!("Undid previous expansion");
 }
 
+/// Avoid spawning `hyprctl` on every plain ASCII expansion when no exclusion,
+/// profile, or Unicode strategy needs active-window metadata.
+fn needs_app_detection(
+    cfg: &Config,
+    text: &str,
+    backend: &str,
+    can_type_with_keymap: bool,
+) -> bool {
+    !cfg.settings.app_exclusions.is_empty()
+        || !cfg.settings.app_profiles.is_empty()
+        || if backend == "uinput" {
+            !can_type_with_keymap
+        } else {
+            text.chars().any(|character| character as u32 > 0xffff)
+        }
+}
+
 fn inject_expansion(
     injector: &Injector,
     config: &Arc<Mutex<Config>>,
     expansion: crate::expander::Expansion,
 ) -> Option<Undo> {
-    let has_exclusions = !config.lock().unwrap().settings.app_exclusions.is_empty();
+    let backend = injector.backend();
+    let can_type = injector.can_type(&expansion.text);
+    let (has_exclusions, detect_app) = {
+        let cfg = config.lock().unwrap();
+        (
+            !cfg.settings.app_exclusions.is_empty(),
+            needs_app_detection(&cfg, &expansion.text, backend, can_type),
+        )
+    };
+    let app = if detect_app {
+        crate::app::detect().ok()
+    } else {
+        None
+    };
     if has_exclusions {
-        match crate::app::detect() {
-            Ok(app) if config.lock().unwrap().excludes_app(&app) => {
+        match &app {
+            Some(app) if config.lock().unwrap().excludes_app(app) => {
                 tracing::info!(
                     class = app.class.as_deref().unwrap_or("<unknown>"),
                     title = app.title.as_deref().unwrap_or("<unknown>"),
@@ -679,14 +709,21 @@ fn inject_expansion(
                 );
                 return None;
             }
-            Ok(_) => {}
-            Err(error) => tracing::warn!(
-                "Could not evaluate app exclusions; allowing expansion: {}",
-                error
+            Some(_) => {}
+            None => tracing::warn!(
+                "Could not evaluate app exclusions; allowing expansion: active application unavailable"
             ),
         }
     }
-    let strategy = non_bmp_strategy(config, &expansion.text);
+    let newline_mode = {
+        let cfg = config.lock().unwrap();
+        resolve_newline_mode(&cfg, app.as_ref(), expansion.newline_mode)
+    };
+    // Rich editors such as Thunderbird and chat composers treat a committed `\n`
+    // as Enter (new paragraph or send), so Shift+Enter bypasses Fcitx5 and
+    // input-method-v2 direct commits and emits real Shift+Enter keystrokes.
+    let use_shift_enter = newline_mode == NewlineMode::ShiftEnter && expansion.text.contains('\n');
+    let strategy = non_bmp_strategy(config, &expansion.text, backend, can_type, app.as_ref());
     let mut direct_commit_attempted = false;
     let compose_non_bmp = match strategy {
         NonBmpStrategy::Keymap => false,
@@ -695,84 +732,95 @@ fn inject_expansion(
             fallback_compose,
             allow_sensitive_hint,
         } => {
-            direct_commit_attempted = true;
-            match injector.replace_with_fcitx5(
-                &expansion.undo_text,
-                &expansion.text,
-                allow_sensitive_hint,
-            ) {
-                DirectCommitResult::Committed => {
-                    tracing::info!(
-                        "Fcitx5 committed the expansion without a Unicode compose fallback"
-                    );
-                    injector.position_cursor(&expansion.text, expansion.cursor_back);
-                    if let Err(error) = injector.flush() {
-                        tracing::error!("Could not finish Fcitx5 expansion injection: {}", error);
+            if use_shift_enter {
+                fallback_compose
+            } else {
+                direct_commit_attempted = true;
+                match injector.replace_with_fcitx5(
+                    &expansion.undo_text,
+                    &expansion.text,
+                    allow_sensitive_hint,
+                ) {
+                    DirectCommitResult::Committed => {
+                        tracing::info!(
+                            "Fcitx5 committed the expansion without a Unicode compose fallback"
+                        );
+                        injector.position_cursor(&expansion.text, expansion.cursor_back);
+                        if let Err(error) = injector.flush() {
+                            tracing::error!(
+                                "Could not finish Fcitx5 expansion injection: {}",
+                                error
+                            );
+                        }
+                        let undo_enabled = config.lock().unwrap().settings.undo_enabled;
+                        return (undo_enabled
+                            && expansion.cursor_back == 0
+                            && !expansion.text.contains('\n'))
+                        .then(|| Undo {
+                            replacement_len: expansion.text.chars().count(),
+                            original: expansion.undo_text,
+                        });
                     }
-                    let undo_enabled = config.lock().unwrap().settings.undo_enabled;
-                    return (undo_enabled
-                        && expansion.cursor_back == 0
-                        && !expansion.text.contains('\n'))
-                    .then(|| Undo {
-                        replacement_len: expansion.text.chars().count(),
-                        original: expansion.undo_text,
-                    });
-                }
-                DirectCommitResult::NotCommitted(reason) => {
-                    tracing::debug!(
-                        "Fcitx5 direct commit unavailable ({reason}); using the keyboard fallback"
-                    );
-                }
-                DirectCommitResult::Suppressed(reason) => {
-                    tracing::info!("Expansion suppressed: {reason}");
-                    return None;
-                }
-                DirectCommitResult::Indeterminate(reason) => {
-                    tracing::error!(
-                        "{reason}; refusing a keyboard retry because the target may already contain the replacement"
-                    );
-                    return None;
-                }
-            }
-            fallback_compose
-        }
-        NonBmpStrategy::InputMethod { fallback_compose } => {
-            direct_commit_attempted = true;
-            match injector.replace_with_input_method(&expansion.undo_text, &expansion.text) {
-                DirectCommitResult::Committed => {
-                    injector.position_cursor(&expansion.text, expansion.cursor_back);
-                    if let Err(error) = injector.flush() {
-                        tracing::error!(
-                            "Could not finish input-method-v2 expansion injection: {}",
-                            error
+                    DirectCommitResult::NotCommitted(reason) => {
+                        tracing::debug!(
+                            "Fcitx5 direct commit unavailable ({reason}); using the keyboard fallback"
                         );
                     }
-                    let undo_enabled = config.lock().unwrap().settings.undo_enabled;
-                    return (undo_enabled
-                        && expansion.cursor_back == 0
-                        && !expansion.text.contains('\n'))
-                    .then(|| Undo {
-                        replacement_len: expansion.text.chars().count(),
-                        original: expansion.undo_text,
-                    });
+                    DirectCommitResult::Suppressed(reason) => {
+                        tracing::info!("Expansion suppressed: {reason}");
+                        return None;
+                    }
+                    DirectCommitResult::Indeterminate(reason) => {
+                        tracing::error!(
+                            "{reason}; refusing a keyboard retry because the target may already contain the replacement"
+                        );
+                        return None;
+                    }
                 }
-                DirectCommitResult::NotCommitted(reason) => {
-                    tracing::debug!(
-                        "input-method-v2 direct commit unavailable ({reason}); using the keyboard fallback"
-                    );
-                }
-                DirectCommitResult::Suppressed(reason) => {
-                    tracing::info!("Expansion suppressed: {reason}");
-                    return None;
-                }
-                DirectCommitResult::Indeterminate(reason) => {
-                    tracing::error!(
-                        "{reason}; refusing a keyboard retry because the target may already contain the replacement"
-                    );
-                    return None;
-                }
+                fallback_compose
             }
-            fallback_compose
+        }
+        NonBmpStrategy::InputMethod { fallback_compose } => {
+            if use_shift_enter {
+                fallback_compose
+            } else {
+                direct_commit_attempted = true;
+                match injector.replace_with_input_method(&expansion.undo_text, &expansion.text) {
+                    DirectCommitResult::Committed => {
+                        injector.position_cursor(&expansion.text, expansion.cursor_back);
+                        if let Err(error) = injector.flush() {
+                            tracing::error!(
+                                "Could not finish input-method-v2 expansion injection: {}",
+                                error
+                            );
+                        }
+                        let undo_enabled = config.lock().unwrap().settings.undo_enabled;
+                        return (undo_enabled
+                            && expansion.cursor_back == 0
+                            && !expansion.text.contains('\n'))
+                        .then(|| Undo {
+                            replacement_len: expansion.text.chars().count(),
+                            original: expansion.undo_text,
+                        });
+                    }
+                    DirectCommitResult::NotCommitted(reason) => {
+                        tracing::debug!(
+                            "input-method-v2 direct commit unavailable ({reason}); using the keyboard fallback"
+                        );
+                    }
+                    DirectCommitResult::Suppressed(reason) => {
+                        tracing::info!("Expansion suppressed: {reason}");
+                        return None;
+                    }
+                    DirectCommitResult::Indeterminate(reason) => {
+                        tracing::error!(
+                            "{reason}; refusing a keyboard retry because the target may already contain the replacement"
+                        );
+                        return None;
+                    }
+                }
+                fallback_compose
+            }
         }
     };
     if direct_commit_attempted {
@@ -782,7 +830,7 @@ fn inject_expansion(
     } else {
         injector.backspace(expansion.delete_count);
     }
-    type_with_fallback(injector, &expansion.text, compose_non_bmp);
+    type_with_fallback(injector, &expansion.text, compose_non_bmp, newline_mode);
     injector.position_cursor(&expansion.text, expansion.cursor_back);
     if let Err(error) = injector.flush() {
         tracing::error!("Could not finish expansion injection: {}", error);
@@ -794,9 +842,14 @@ fn inject_expansion(
     })
 }
 
-fn type_with_fallback(injector: &Injector, text: &str, compose_non_bmp: bool) {
+fn type_with_fallback(
+    injector: &Injector,
+    text: &str,
+    compose_non_bmp: bool,
+    newline_mode: NewlineMode,
+) {
     if injector.backend() == "wayland" {
-        match injector.type_wayland_text(text, compose_non_bmp) {
+        match injector.type_backend_text(text, compose_non_bmp, newline_mode) {
             Ok(()) => return,
             Err(error) if compose_non_bmp => {
                 tracing::error!(
@@ -809,10 +862,45 @@ fn type_with_fallback(injector: &Injector, text: &str, compose_non_bmp: bool) {
         }
     }
     if injector.can_type(text) {
-        injector.type_text(text);
-    } else if let Err(error) = injector.type_unicode(text) {
+        injector.type_text_with_newline_mode(text, newline_mode);
+    } else if injector.backend() == "uinput" {
+        if compose_non_bmp {
+            if let Err(error) = injector.type_backend_text(text, true, newline_mode) {
+                tracing::error!("uinput Unicode compose injection failed: {}", error);
+            }
+        } else if crate::injector::compositor_supports_virtual_keyboard() {
+            if let Err(error) = injector.type_unicode_with_newline_mode(text, newline_mode) {
+                tracing::error!("Unicode fallback failed: {}", error);
+            }
+        } else {
+            tracing::warn!(
+                "wtype requires virtual-keyboard-v1; using uinput Unicode compose fallback"
+            );
+            if let Err(error) = injector.type_backend_text(text, true, newline_mode) {
+                tracing::error!("uinput Unicode compose injection failed: {}", error);
+            }
+        }
+    } else if let Err(error) = injector.type_unicode_with_newline_mode(text, newline_mode) {
         tracing::error!("Unicode fallback failed: {}", error);
     }
+}
+
+fn resolve_newline_mode(
+    cfg: &Config,
+    app: Option<&crate::app::AppInfo>,
+    match_override: Option<NewlineMode>,
+) -> NewlineMode {
+    if let Some(mode) = match_override {
+        return mode;
+    }
+    if let Some(mode) = app
+        .and_then(|app| cfg.settings.profile_index(app))
+        .and_then(|index| cfg.settings.app_profiles.get(index))
+        .and_then(|profile| profile.newline_mode)
+    {
+        return mode;
+    }
+    cfg.settings.newline_mode
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -828,14 +916,26 @@ enum NonBmpStrategy {
     },
 }
 
-fn non_bmp_strategy(config: &Arc<Mutex<Config>>, text: &str) -> NonBmpStrategy {
-    if !text.chars().any(|character| character as u32 > 0xffff) {
+fn non_bmp_strategy(
+    config: &Arc<Mutex<Config>>,
+    text: &str,
+    backend: &str,
+    can_type_with_keymap: bool,
+    app: Option<&crate::app::AppInfo>,
+) -> NonBmpStrategy {
+    // GNOME Mutter and KDE KWin do not implement zwp_virtual_keyboard_v1, so
+    // uinput lacks synthetic text keymaps. Treat any non-keymap character as a
+    // Unicode injection problem instead of only characters above U+FFFF.
+    let needs_unicode_strategy = if backend == "uinput" {
+        !can_type_with_keymap
+    } else {
+        text.chars().any(|character| character as u32 > 0xffff)
+    };
+    if !needs_unicode_strategy {
         return NonBmpStrategy::Keymap;
     }
-    let app = crate::app::detect().ok();
     let cfg = config.lock().unwrap();
     let profile = app
-        .as_ref()
         .and_then(|app| cfg.settings.profile_index(app))
         .and_then(|index| cfg.settings.app_profiles.get(index));
     let mode = profile
@@ -844,27 +944,32 @@ fn non_bmp_strategy(config: &Arc<Mutex<Config>>, text: &str) -> NonBmpStrategy {
     let sensitive_hint = profile
         .and_then(|profile| profile.fcitx_sensitive_hint)
         .unwrap_or(cfg.settings.fcitx_sensitive_hint);
-    strategy_for_app(mode, sensitive_hint, app.as_ref())
+    strategy_for_app(mode, sensitive_hint, app, backend)
 }
 
 fn strategy_for_app(
     mode: NonBmpInput,
     sensitive_hint: FcitxSensitiveHint,
     app: Option<&crate::app::AppInfo>,
+    backend: &str,
 ) -> NonBmpStrategy {
+    let fallback_compose =
+        backend == "uinput" || app.is_some_and(crate::app::AppInfo::uses_chromium_text_input);
     let fcitx5 = || NonBmpStrategy::Fcitx5 {
-        fallback_compose: app.is_some_and(crate::app::AppInfo::uses_chromium_text_input),
+        fallback_compose,
         allow_sensitive_hint: sensitive_hint == FcitxSensitiveHint::Allow,
     };
     match mode {
         NonBmpInput::Keymap => NonBmpStrategy::Keymap,
         NonBmpInput::Compose => NonBmpStrategy::Compose,
         NonBmpInput::Fcitx5 => fcitx5(),
-        NonBmpInput::InputMethod => NonBmpStrategy::InputMethod {
-            fallback_compose: app.is_some_and(crate::app::AppInfo::uses_chromium_text_input),
-        },
+        NonBmpInput::InputMethod => NonBmpStrategy::InputMethod { fallback_compose },
         NonBmpInput::Auto => {
-            if app.is_some_and(crate::app::AppInfo::uses_chromium_text_input) {
+            // On uinput there is no synthetic Wayland text keymap, and wtype
+            // fails on compositors without virtual-keyboard-v1, so prefer
+            // Fcitx5 direct commit with uinput Ctrl+Shift+U compose fallback.
+            if backend == "uinput" || app.is_some_and(crate::app::AppInfo::uses_chromium_text_input)
+            {
                 fcitx5()
             } else {
                 NonBmpStrategy::Keymap
@@ -1332,7 +1437,8 @@ mod tests {
             strategy_for_app(
                 NonBmpInput::Auto,
                 FcitxSensitiveHint::Allow,
-                Some(&chromium)
+                Some(&chromium),
+                "wayland"
             ),
             NonBmpStrategy::Fcitx5 {
                 fallback_compose: true,
@@ -1343,7 +1449,8 @@ mod tests {
             strategy_for_app(
                 NonBmpInput::Auto,
                 FcitxSensitiveHint::Allow,
-                Some(&terminal)
+                Some(&terminal),
+                "wayland"
             ),
             NonBmpStrategy::Keymap
         );
@@ -1351,7 +1458,8 @@ mod tests {
             strategy_for_app(
                 NonBmpInput::Keymap,
                 FcitxSensitiveHint::Allow,
-                Some(&chromium)
+                Some(&chromium),
+                "wayland"
             ),
             NonBmpStrategy::Keymap
         );
@@ -1359,7 +1467,8 @@ mod tests {
             strategy_for_app(
                 NonBmpInput::Compose,
                 FcitxSensitiveHint::Allow,
-                Some(&terminal)
+                Some(&terminal),
+                "wayland"
             ),
             NonBmpStrategy::Compose
         );
@@ -1367,7 +1476,8 @@ mod tests {
             strategy_for_app(
                 NonBmpInput::Fcitx5,
                 FcitxSensitiveHint::Allow,
-                Some(&chromium)
+                Some(&chromium),
+                "wayland"
             ),
             NonBmpStrategy::Fcitx5 {
                 fallback_compose: true,
@@ -1378,7 +1488,8 @@ mod tests {
             strategy_for_app(
                 NonBmpInput::Fcitx5,
                 FcitxSensitiveHint::Suppress,
-                Some(&terminal)
+                Some(&terminal),
+                "wayland"
             ),
             NonBmpStrategy::Fcitx5 {
                 fallback_compose: false,
@@ -1389,7 +1500,8 @@ mod tests {
             strategy_for_app(
                 NonBmpInput::InputMethod,
                 FcitxSensitiveHint::Allow,
-                Some(&chromium)
+                Some(&chromium),
+                "wayland"
             ),
             NonBmpStrategy::InputMethod {
                 fallback_compose: true
@@ -1399,7 +1511,8 @@ mod tests {
             strategy_for_app(
                 NonBmpInput::InputMethod,
                 FcitxSensitiveHint::Suppress,
-                Some(&terminal)
+                Some(&terminal),
+                "wayland"
             ),
             NonBmpStrategy::InputMethod {
                 fallback_compose: false
@@ -1544,6 +1657,7 @@ mod tests {
                     text: "expanded".to_string(),
                     cursor_back: 0,
                     undo_text: "x".to_string(),
+                    newline_mode: None,
                 },
             }),
             ..InputState::default()
@@ -1573,5 +1687,115 @@ mod tests {
         assert!(is_config_change(&notify::EventKind::Remove(
             RemoveKind::Any
         )));
+    }
+
+    #[test]
+    fn newline_mode_precedence_is_match_then_profile_then_settings() {
+        let app = crate::app::AppInfo {
+            class: Some("thunderbird".into()),
+            title: None,
+            exec: None,
+        };
+        let mut cfg = Config::default();
+        assert_eq!(
+            resolve_newline_mode(&cfg, Some(&app), None),
+            NewlineMode::Enter
+        );
+        cfg.settings.newline_mode = NewlineMode::ShiftEnter;
+        assert_eq!(
+            resolve_newline_mode(&cfg, Some(&app), None),
+            NewlineMode::ShiftEnter
+        );
+        cfg.settings.app_profiles.push(crate::config::AppProfile {
+            name: "Mail".into(),
+            filter: crate::config::AppFilter {
+                class: Some("thunderbird".into()),
+                ..Default::default()
+            },
+            newline_mode: Some(NewlineMode::Enter),
+            ..Default::default()
+        });
+        assert_eq!(
+            resolve_newline_mode(&cfg, Some(&app), None),
+            NewlineMode::Enter
+        );
+        assert_eq!(
+            resolve_newline_mode(&cfg, Some(&app), Some(NewlineMode::ShiftEnter)),
+            NewlineMode::ShiftEnter
+        );
+    }
+
+    #[test]
+    fn strategy_for_uinput_prefers_fcitx5_with_compose_fallback() {
+        let plain_app = crate::app::AppInfo {
+            class: Some("org.kde.konsole".into()),
+            title: None,
+            exec: None,
+        };
+        assert_eq!(
+            strategy_for_app(
+                NonBmpInput::Auto,
+                FcitxSensitiveHint::Allow,
+                Some(&plain_app),
+                "wayland"
+            ),
+            NonBmpStrategy::Keymap
+        );
+        assert_eq!(
+            strategy_for_app(
+                NonBmpInput::Auto,
+                FcitxSensitiveHint::Allow,
+                Some(&plain_app),
+                "uinput"
+            ),
+            NonBmpStrategy::Fcitx5 {
+                fallback_compose: true,
+                allow_sensitive_hint: true,
+            }
+        );
+        assert_eq!(
+            strategy_for_app(
+                NonBmpInput::Compose,
+                FcitxSensitiveHint::Suppress,
+                Some(&plain_app),
+                "uinput"
+            ),
+            NonBmpStrategy::Compose
+        );
+        assert_eq!(
+            strategy_for_app(
+                NonBmpInput::Keymap,
+                FcitxSensitiveHint::Allow,
+                Some(&plain_app),
+                "uinput"
+            ),
+            NonBmpStrategy::Keymap
+        );
+    }
+
+    #[test]
+    fn needs_app_detection_skips_plain_ascii_without_rules() {
+        let mut cfg = Config::default();
+        assert!(!needs_app_detection(&cfg, "hello", "wayland", true));
+        assert!(!needs_app_detection(&cfg, "hello", "uinput", true));
+        assert!(needs_app_detection(&cfg, "hi 😁", "wayland", true));
+        assert!(needs_app_detection(&cfg, "hi →", "uinput", false));
+
+        cfg.settings.app_exclusions.push(crate::config::AppFilter {
+            class: Some("1Password".into()),
+            ..Default::default()
+        });
+        assert!(needs_app_detection(&cfg, "hello", "wayland", true));
+
+        cfg.settings.app_exclusions.clear();
+        cfg.settings.app_profiles.push(crate::config::AppProfile {
+            name: "Mail".into(),
+            filter: crate::config::AppFilter {
+                class: Some("thunderbird".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        assert!(needs_app_detection(&cfg, "hello", "wayland", true));
     }
 }

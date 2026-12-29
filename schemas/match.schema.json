@@ -284,6 +284,19 @@
             "capitalize",
             "capitalize_words"
           ]
+        },
+        "newline_mode": {
+          "anyOf": [
+            {
+              "enum": [
+                "enter",
+                "shift_enter"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [

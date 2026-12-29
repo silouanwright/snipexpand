@@ -39,6 +39,7 @@ trigger_mode: immediate # or space
 terminators: [space]    # any combination of space, enter, tab
 word_separators: [" ", ".", ","] # optional boundary override
 regex_max_buffer: 256 # 32 to 4096 characters
+newline_mode: enter     # enter or shift_enter (soft line breaks in Thunderbird/chat apps)
 injection_backend: auto # auto, wayland, or uinput; restart after changing
 non_bmp_input: auto # auto, keymap, fcitx5, compose, or input_method
 fcitx_sensitive_hint: allow # allow or suppress; Password is always blocked
@@ -60,6 +61,7 @@ app_profiles:           # first matching profile wins
     trigger_mode: space
     terminators: [space, enter]
     word_separators: [" ", ".", ","]
+    newline_mode: shift_enter
     injection_delay_ms: 1
     injection_settle_ms: 10
     compose_delay_ms: 5
@@ -67,6 +69,11 @@ app_profiles:           # first matching profile wins
     non_bmp_input: compose
     fcitx_sensitive_hint: suppress
 ```
+
+Matches also accept `newline_mode: enter` or `newline_mode: shift_enter`,
+overriding any active profile or global setting. When `shift_enter` applies to a
+multiline replacement, SnipExpand bypasses direct text commits (Fcitx5 and
+`input-method-v2`) so each `\n` is emitted as `Shift+Enter`.
 
 Profile filters accept `title`, `class`, and `exec` regular expressions. A
 profile can enable or disable expansion, select match files, and override the
@@ -131,8 +138,11 @@ never registers input-method-v2 in `auto`, `keymap`, `fcitx5`, or `compose`
 mode. Its Fcitx5 addon uses the existing owner's public input-context API
 instead. Setting `input_method` opts into seat ownership and requires a daemon
 restart. It is normally unavailable on Omarchy while Fcitx5 owns the seat, and
-it is not a replacement for Fcitx5. Non-Wayland and unsupported Wayland
-environments retain the existing uinput or virtual-keyboard fallback.
+it is not a replacement for Fcitx5. Non-Wayland and unsupported Wayland environments (such as GNOME and KDE Plasma,
+which do not implement `virtual-keyboard-v1`) use the `/dev/uinput` fallback.
+When a replacement contains characters outside the active keymap on `uinput`,
+`auto` tries Fcitx5 direct commit first and falls back to `uinput`
+`Ctrl+Shift+U` Unicode compose instead of `wtype`.
 
 Compose input is emitted by the persistent Wayland injector rather than a
 per-character subprocess. `compose_delay_ms` controls pacing between the

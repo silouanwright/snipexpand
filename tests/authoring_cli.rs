@@ -485,3 +485,102 @@ fn unicode_settings_schema_and_parser_agree_after_integration() {
         check_case("config", settings, false, false);
     }
 }
+
+#[test]
+fn newline_mode_schema_and_parser_agree() {
+    for mode in ["enter", "shift_enter"] {
+        check_case(
+            "config",
+            json!({
+                "newline_mode": mode,
+                "app_profiles": [{
+                    "name": "Mail",
+                    "filter": { "class": "thunderbird" },
+                    "newline_mode": mode
+                }]
+            }),
+            true,
+            true,
+        );
+        check_case(
+            "match",
+            json!({
+                "matches": [{
+                    "trigger": ";sig",
+                    "replace": "Kind regards,\nJohn",
+                    "newline_mode": mode
+                }]
+            }),
+            true,
+            true,
+        );
+    }
+    check_case(
+        "config",
+        json!({"newline_mode": "ctrl_enter"}),
+        false,
+        false,
+    );
+    check_case(
+        "match",
+        json!({"matches": [{"trigger": ";sig", "replace": "a\nb", "newline_mode": "ctrl_enter"}]}),
+        false,
+        false,
+    );
+}
+
+#[test]
+fn newline_mode_cli_check_and_render_preserve_multiline_output() {
+    let h = Harness::new();
+    h.write(
+        "config.yml",
+        "newline_mode: shift_enter\napp_profiles:\n  - name: Mail\n    filter: { class: thunderbird }\n    newline_mode: enter\n",
+    );
+    h.write(
+        "match/mail.yml",
+        "matches:\n  - trigger: ';sig'\n    replace: \"Kind regards,$|$\\nJohn\"\n    newline_mode: shift_enter\n",
+    );
+    h.success(&["check"]);
+    let rendered: Value =
+        serde_json::from_slice(&h.success(&["render", ";sig", "--json"])).unwrap();
+    assert_eq!(rendered["text"], "Kind regards,\nJohn");
+    assert_eq!(rendered["cursor_position"], 13);
+
+    h.write("config.yml", "newline_mode: ctrl_enter\n");
+    assert!(!h.run(&["check"]).status.success());
+}
+
+#[test]
+fn doctor_json_reports_compositor_check_and_clear_missing_daemon_detail() {
+    let h = Harness::new();
+    h.write("config.yml", "trigger_mode: immediate\n");
+    h.write("match/base.yml", "matches: []\n");
+    let output = h.run(&["doctor", "--json"]);
+    assert!(!output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let report: Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("invalid JSON ({e}); stdout={stdout:?}; stderr={stderr:?}"));
+    assert_eq!(report["ok"], false);
+    let checks = report["checks"].as_array().unwrap();
+    let ids: Vec<&str> = checks.iter().map(|c| c["id"].as_str().unwrap()).collect();
+    for required_id in [
+        "wayland_session",
+        "wayland_virtual_keyboard",
+        "keyboard_access",
+        "uinput_writable",
+        "wtype",
+        "configuration",
+        "daemon",
+        "fcitx5_bridge_installed",
+        "fcitx5_bridge_loaded",
+    ] {
+        assert!(ids.contains(&required_id), "missing check id {required_id}");
+    }
+    let daemon = checks.iter().find(|c| c["id"] == "daemon").unwrap();
+    assert_eq!(daemon["ok"], false);
+    assert_eq!(
+        daemon["detail"],
+        "Daemon is not running (IPC socket not found)"
+    );
+}

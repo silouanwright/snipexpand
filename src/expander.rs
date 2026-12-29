@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use std::collections::{HashMap, VecDeque};
 
-use crate::config::{Match, TriggerMode, UppercaseStyle, VariableKind};
+use crate::config::{Match, NewlineMode, TriggerMode, UppercaseStyle, VariableKind};
 
 #[derive(Debug, PartialEq)]
 pub struct Expansion {
@@ -9,6 +9,7 @@ pub struct Expansion {
     pub text: String,
     pub cursor_back: usize,
     pub undo_text: String,
+    pub newline_mode: Option<NewlineMode>,
 }
 
 pub struct Expander {
@@ -31,6 +32,7 @@ pub(crate) struct CompiledMatch {
     right_word: bool,
     propagate_case: bool,
     uppercase_style: UppercaseStyle,
+    newline_mode: Option<NewlineMode>,
 }
 
 pub(crate) trait IntoCompiledMatches {
@@ -51,6 +53,7 @@ impl IntoCompiledMatches for Match {
                 right_word: self.word || self.right_word,
                 propagate_case: self.propagate_case,
                 uppercase_style: self.uppercase_style,
+                newline_mode: self.newline_mode,
             });
         }
         if let Some(pattern) = &self.regex {
@@ -68,6 +71,7 @@ impl IntoCompiledMatches for Match {
                 right_word: self.word || self.right_word,
                 propagate_case: self.propagate_case,
                 uppercase_style: self.uppercase_style,
+                newline_mode: self.newline_mode,
             });
         }
     }
@@ -86,6 +90,7 @@ impl IntoCompiledMatches for (String, String) {
             right_word: false,
             propagate_case: false,
             uppercase_style: UppercaseStyle::Uppercase,
+            newline_mode: None,
         });
     }
 }
@@ -229,6 +234,7 @@ impl Expander {
                     undo_text: terminator.map_or(typed_trigger.clone(), |value| {
                         format!("{typed_trigger}{value}")
                     }),
+                    newline_mode: item.newline_mode,
                 });
             }
         }
@@ -277,6 +283,7 @@ impl Expander {
                 text,
                 cursor_back,
                 undo_text: format!("{}{}", typed_trigger, separator),
+                newline_mode: item.newline_mode,
             });
         }
         None
@@ -313,6 +320,7 @@ impl Expander {
             text,
             cursor_back,
             undo_text: String::new(),
+            newline_mode: item.newline_mode,
         }))
     }
 
@@ -566,6 +574,7 @@ mod tests {
             right_word: false,
             propagate_case: false,
             uppercase_style: UppercaseStyle::Uppercase,
+            newline_mode: None,
             source: PathBuf::from("test.yml"),
         }
     }
@@ -602,6 +611,7 @@ mod tests {
                 text: "****".to_string(),
                 cursor_back: 2,
                 undo_text: String::new(),
+                newline_mode: None,
             })
         );
     }
@@ -620,6 +630,7 @@ mod tests {
                 text: "user@example.com".to_string(),
                 cursor_back: 0,
                 undo_text: "/mail".to_string(),
+                newline_mode: None,
             })
         );
     }
@@ -679,6 +690,7 @@ mod tests {
                 text: "user@example.com".to_string(),
                 cursor_back: 0,
                 undo_text: "/mail".to_string(),
+                newline_mode: None,
             }),
             "second match after reset should fire"
         );
@@ -698,6 +710,7 @@ mod tests {
                 text: "Best regards,\nSilouan".to_string(),
                 cursor_back: 0,
                 undo_text: "/sig".to_string(),
+                newline_mode: None,
             })
         );
     }
@@ -734,6 +747,7 @@ mod tests {
                 text: "user@example.com".to_string(),
                 cursor_back: 0,
                 undo_text: "/mail".to_string(),
+                newline_mode: None,
             }),
             "trigger should still match even after long prefix input"
         );
@@ -759,6 +773,7 @@ mod tests {
                 text: "+1-555-0100".to_string(),
                 cursor_back: 0,
                 undo_text: "/phone".to_string(),
+                newline_mode: None,
             })
         );
     }
@@ -841,6 +856,7 @@ mod tests {
                 text: "user@example.com".to_string(),
                 cursor_back: 0,
                 undo_text: ";mail ".to_string(),
+                newline_mode: None,
             })
         );
     }
@@ -947,6 +963,7 @@ mod tests {
                 text: "fn demo() {\n    \n}".to_string(),
                 cursor_back: 2,
                 undo_text: ";fn".to_string(),
+                newline_mode: None,
             })
         );
     }
@@ -981,6 +998,7 @@ mod tests {
                 text: "animal.".to_string(),
                 cursor_back: 0,
                 undo_text: "cat.".to_string(),
+                newline_mode: None,
             })
         );
     }
@@ -1180,5 +1198,51 @@ mod tests {
             render(&compiled, item, &HashMap::new(), now).unwrap(),
             "2026-12-31T23:59:59.999999999Z 2026-12-31T23:59:59.999999999Z"
         );
+    }
+
+    #[test]
+    fn newline_mode_propagates_across_match_paths() {
+        let mut literal = structured_match(";sig", "a\nb");
+        literal.newline_mode = Some(NewlineMode::ShiftEnter);
+        let mut right_word = structured_match("bye", "See you\nsoon");
+        right_word.right_word = true;
+        right_word.newline_mode = Some(NewlineMode::Enter);
+        let mut regex_match = structured_match("unused", "Line 1\n{{n}}");
+        regex_match.triggers.clear();
+        regex_match.regex = Some(r"line-(?P<n>\d)".into());
+        regex_match.newline_mode = Some(NewlineMode::ShiftEnter);
+
+        let mut engine = Expander::new(
+            vec![literal, right_word, regex_match],
+            TriggerMode::Immediate,
+        );
+        assert_eq!(
+            engine
+                .expansion_for_trigger(";sig", None)
+                .unwrap()
+                .unwrap()
+                .newline_mode,
+            Some(NewlineMode::ShiftEnter)
+        );
+        let sig_exp = ";sig"
+            .chars()
+            .filter_map(|c| engine.push_char(c))
+            .last()
+            .unwrap();
+        assert_eq!(sig_exp.newline_mode, Some(NewlineMode::ShiftEnter));
+
+        let word_exp = "bye "
+            .chars()
+            .filter_map(|c| engine.push_char(c))
+            .last()
+            .unwrap();
+        assert_eq!(word_exp.newline_mode, Some(NewlineMode::Enter));
+
+        let rx_exp = "line-2"
+            .chars()
+            .filter_map(|c| engine.push_char(c))
+            .last()
+            .unwrap();
+        assert_eq!(rx_exp.newline_mode, Some(NewlineMode::ShiftEnter));
     }
 }

@@ -24,6 +24,7 @@ proptest! {
                 delete_count: trigger.chars().count() + 1,
                 text: "expanded ".into(), cursor_back: 0,
                 undo_text: format!("{trigger} "),
+                newline_mode: None,
             }));
         }
     }
@@ -40,6 +41,7 @@ proptest! {
         prop_assert_eq!(engine.push_char(' '), Some(Expansion {
             delete_count: 7 + digits.len(), text: format!("id={digits}"),
             cursor_back: 0, undo_text: format!("issue-{digits} "),
+            newline_mode: None,
         }));
     }
 
@@ -87,6 +89,7 @@ proptest! {
                                 delete_count: t.chars().count() + usize::from(terminator),
                                 text: format!("<{t}>"), cursor_back: 0,
                                 undo_text: if terminator { format!("{t}{c}") } else { t.clone() },
+                                newline_mode: None,
                             })
                     } else { None };
                     let actual = engine.push_char(c);

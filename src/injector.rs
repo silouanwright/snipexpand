@@ -22,8 +22,29 @@ use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
 };
 use xkbcommon::xkb;
 
-use crate::config::InjectionBackend;
+use crate::config::{InjectionBackend, NewlineMode};
 use crate::fcitx5::DirectCommitResult;
+
+/// Probes the Wayland registry directly instead of checking whether `wtype`
+/// is installed, because compositors like GNOME Mutter and KDE KWin do not
+/// expose `zwp_virtual_keyboard_manager_v1` even when `wtype` is present.
+pub fn compositor_supports_virtual_keyboard() -> bool {
+    let Ok(connection) = Connection::connect_to_env() else {
+        return false;
+    };
+    let display = connection.display();
+    let mut queue = connection.new_event_queue::<VirtualKeyboardState>();
+    let qh = queue.handle();
+    let mut state = VirtualKeyboardState {
+        seat: None,
+        manager: None,
+    };
+    display.get_registry(&qh, ());
+    if queue.roundtrip(&mut state).is_err() {
+        return false;
+    }
+    state.manager.is_some()
+}
 
 // ---------------------------------------------------------------------------
 // Public API
@@ -155,6 +176,7 @@ enum InjectionCmd {
     Text {
         text: String,
         compose_non_bmp: bool,
+        newline_mode: NewlineMode,
         compose_timing: ComposeTiming,
         done: mpsc::Sender<std::result::Result<(), String>>,
     },
@@ -396,10 +418,21 @@ impl Injector {
     }
 
     pub fn type_text(&self, text: &str) {
+        self.type_text_with_newline_mode(text, NewlineMode::Enter);
+    }
+
+    pub fn type_text_with_newline_mode(&self, text: &str, newline_mode: NewlineMode) {
         for ch in text.chars() {
             if ch == '\n' {
-                let _ = self.tx.send(InjectionCmd::Key { code: 28, value: 1 }); // KEY_ENTER
-                let _ = self.tx.send(InjectionCmd::Key { code: 28, value: 0 });
+                if newline_mode == NewlineMode::ShiftEnter {
+                    let _ = self.tx.send(InjectionCmd::Key { code: 42, value: 1 }); // KEY_LEFTSHIFT
+                    let _ = self.tx.send(InjectionCmd::Key { code: 28, value: 1 }); // KEY_ENTER
+                    let _ = self.tx.send(InjectionCmd::Key { code: 28, value: 0 });
+                    let _ = self.tx.send(InjectionCmd::Key { code: 42, value: 0 });
+                } else {
+                    let _ = self.tx.send(InjectionCmd::Key { code: 28, value: 1 }); // KEY_ENTER
+                    let _ = self.tx.send(InjectionCmd::Key { code: 28, value: 0 });
+                }
                 continue;
             }
             match self.keymap.lookup(ch) {
@@ -439,24 +472,36 @@ impl Injector {
             .all(|ch| ch == '\n' || ch == '\t' || self.keymap.lookup(ch).is_some())
     }
 
-    pub fn type_wayland_text(&self, text: &str, compose_non_bmp: bool) -> Result<()> {
+    pub fn type_backend_text(
+        &self,
+        text: &str,
+        compose_non_bmp: bool,
+        newline_mode: NewlineMode,
+    ) -> Result<()> {
         let (done, result) = mpsc::channel();
         let compose_timing = ComposeTiming {
             delay_ms: self.compose_delay_ms.load(Ordering::Relaxed),
             settle_ms: self.compose_settle_ms.load(Ordering::Relaxed),
         };
-        let timeout = wayland_text_timeout(text, compose_non_bmp, compose_timing);
+        let timeout = text_injection_timeout(
+            text,
+            self.backend,
+            compose_non_bmp,
+            compose_timing,
+            &self.keymap,
+        );
         self.tx
             .send(InjectionCmd::Text {
                 text: text.to_string(),
                 compose_non_bmp,
+                newline_mode,
                 compose_timing,
                 done,
             })
-            .context("Wayland injection thread stopped")?;
+            .context("injection thread stopped")?;
         result
             .recv_timeout(timeout)
-            .context("timed out waiting for Wayland text injection")?
+            .context("timed out waiting for text injection")?
             .map_err(anyhow::Error::msg)
     }
 
@@ -516,6 +561,37 @@ impl Injector {
     /// Last-resort compositor injection when the persistent startup text
     /// keymaps do not contain a newly configured character.
     pub fn type_unicode(&self, text: &str) -> Result<()> {
+        self.type_unicode_with_newline_mode(text, NewlineMode::Enter)
+    }
+
+    pub fn type_unicode_with_newline_mode(
+        &self,
+        text: &str,
+        newline_mode: NewlineMode,
+    ) -> Result<()> {
+        if newline_mode == NewlineMode::ShiftEnter && text.contains('\n') {
+            for (index, segment) in text.split('\n').enumerate() {
+                if index > 0 {
+                    let _ = self.tx.send(InjectionCmd::Key { code: 42, value: 1 }); // KEY_LEFTSHIFT
+                    let _ = self.tx.send(InjectionCmd::Key { code: 28, value: 1 }); // KEY_ENTER
+                    let _ = self.tx.send(InjectionCmd::Key { code: 28, value: 0 });
+                    let _ = self.tx.send(InjectionCmd::Key { code: 42, value: 0 });
+                    self.flush()?;
+                }
+                if !segment.is_empty() {
+                    self.flush()?;
+                    let status = std::process::Command::new("wtype")
+                        .arg("--")
+                        .arg(segment)
+                        .status()
+                        .context("run wtype Unicode fallback")?;
+                    if !status.success() {
+                        anyhow::bail!("wtype Unicode fallback exited with {status}");
+                    }
+                }
+            }
+            return Ok(());
+        }
         self.flush()?;
         let status = std::process::Command::new("wtype")
             .arg("--")
@@ -591,6 +667,7 @@ trait KeyboardTransport {
         _text: &str,
         _delay_ms: u64,
         _compose_non_bmp: bool,
+        _newline_mode: NewlineMode,
         _compose_timing: ComposeTiming,
     ) -> Result<()> {
         anyhow::bail!("text injection is unsupported by this backend")
@@ -605,25 +682,202 @@ trait KeyboardTransport {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UinputStroke {
+    Key { code: u16, shift: bool, altgr: bool },
+    Enter,
+    ShiftEnter,
+    Tab,
+    Compose(Vec<ComposeKey>),
+}
+
+/// Resolves the entire replacement into evdev strokes up front so a missing
+/// character fails cleanly before any keystroke is emitted into the target app.
+fn resolve_uinput_text(
+    keymap: &KeymapLookup,
+    text: &str,
+    compose_unicode: bool,
+    newline_mode: NewlineMode,
+) -> Result<Vec<UinputStroke>> {
+    text.chars()
+        .map(|character| {
+            if character == '\n' {
+                return Ok(if newline_mode == NewlineMode::ShiftEnter {
+                    UinputStroke::ShiftEnter
+                } else {
+                    UinputStroke::Enter
+                });
+            }
+            if character == '\t' {
+                return Ok(UinputStroke::Tab);
+            }
+            if let Some(key) = keymap.lookup(character) {
+                let code = u16::try_from(key.evdev_code)
+                    .context("keymap keycode does not fit Linux input range")?;
+                return match key.level {
+                    0 => Ok(UinputStroke::Key {
+                        code,
+                        shift: false,
+                        altgr: false,
+                    }),
+                    1 => Ok(UinputStroke::Key {
+                        code,
+                        shift: true,
+                        altgr: false,
+                    }),
+                    2 => Ok(UinputStroke::Key {
+                        code,
+                        shift: false,
+                        altgr: true,
+                    }),
+                    3 => Ok(UinputStroke::Key {
+                        code,
+                        shift: true,
+                        altgr: true,
+                    }),
+                    level => anyhow::bail!(
+                        "active keymap requires unsupported level {level} for character {character:?}"
+                    ),
+                };
+            }
+            if compose_unicode {
+                Ok(UinputStroke::Compose(resolve_unicode_compose(
+                    keymap, character,
+                )?))
+            } else {
+                anyhow::bail!("character {character:?} is not in the active keymap")
+            }
+        })
+        .collect()
+}
+
+fn emit_with_modifiers<F>(
+    ctrl: bool,
+    shift: bool,
+    altgr: bool,
+    code: u16,
+    emit: &mut F,
+) -> Result<()>
+where
+    F: FnMut(u16, i32) -> Result<()>,
+{
+    let mut held = [false; 3]; // [ctrl, shift, altgr]
+    let result = (|| -> Result<()> {
+        if ctrl {
+            emit(29, 1)?;
+            held[0] = true;
+        }
+        if shift {
+            emit(42, 1)?;
+            held[1] = true;
+        }
+        if altgr {
+            emit(100, 1)?;
+            held[2] = true;
+        }
+        emit(code, 1)?;
+        emit(code, 0)?;
+        Ok(())
+    })();
+
+    // Always unwind depressed modifiers in reverse order, even on mid-stroke
+    // errors, so Ctrl/Shift/AltGr cannot remain stuck in the compositor.
+    let mut release_err = None;
+    for (index, mod_code) in [(2, 100u16), (1, 42u16), (0, 29u16)] {
+        if held[index] {
+            if let Err(error) = emit(mod_code, 0) {
+                if release_err.is_none() {
+                    release_err = Some(error);
+                }
+            }
+        }
+    }
+    result?;
+    if let Some(error) = release_err {
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn emit_uinput_compose<F>(
+    sequence: &[ComposeKey],
+    timing: ComposeTiming,
+    emit: &mut F,
+) -> Result<()>
+where
+    F: FnMut(u16, i32) -> Result<()>,
+{
+    sleep_ms(timing.settle_ms);
+    for key in sequence {
+        emit_with_modifiers(key.control, key.shift, key.altgr, key.code, emit)?;
+        sleep_ms(timing.delay_ms);
+    }
+    sleep_ms(timing.settle_ms);
+    Ok(())
+}
+
+fn emit_uinput_strokes<F>(
+    strokes: &[UinputStroke],
+    delay_ms: u64,
+    compose_timing: ComposeTiming,
+    emit: &mut F,
+) -> Result<()>
+where
+    F: FnMut(u16, i32) -> Result<()>,
+{
+    for stroke in strokes {
+        match stroke {
+            UinputStroke::Key { code, shift, altgr } => {
+                emit_with_modifiers(false, *shift, *altgr, *code, emit)?;
+            }
+            UinputStroke::Enter => {
+                emit(28, 1)?;
+                emit(28, 0)?;
+            }
+            UinputStroke::ShiftEnter => {
+                emit_with_modifiers(false, true, false, 28, emit)?;
+            }
+            UinputStroke::Tab => {
+                emit(15, 1)?;
+                emit(15, 0)?;
+            }
+            UinputStroke::Compose(sequence) => {
+                emit_uinput_compose(sequence, compose_timing, emit)?;
+            }
+        }
+        sleep_ms(delay_ms);
+    }
+    Ok(())
+}
+
 struct UinputKeyboard {
     device: evdev::uinput::VirtualDevice,
+    keymap_lookup: KeymapLookup,
 }
 
 impl UinputKeyboard {
-    fn new() -> Result<Self> {
+    fn new(keymap: &str) -> Result<Self> {
         let mut keys = AttributeSet::<KeyCode>::new();
         for code in 1u16..=248 {
             keys.insert(KeyCode::new(code));
         }
 
         let device = VirtualDevice::builder()
-            .context("Failed to open /dev/uinput; is the 'input' group set?")?
+            .context("Failed to open /dev/uinput; run snipexpand install --keyboard-access or grant your local session write access to /dev/uinput")?
             .name("snipexpand virtual keyboard")
             .with_keys(&keys)
             .context("UI_SET_KEYBIT failed")?
             .build()
             .context("UI_DEV_CREATE failed")?;
-        Ok(Self { device })
+        let keymap_lookup = if keymap.is_empty() {
+            KeymapLookup::build_default_data().lookup
+        } else {
+            KeymapLookup::build(keymap)
+        };
+        Ok(Self {
+            device,
+            keymap_lookup,
+        })
     }
 }
 
@@ -634,6 +888,20 @@ impl KeyboardTransport for UinputKeyboard {
             InputEvent::new(EventType::SYNCHRONIZATION.0, 0, 0),
         ];
         self.device.emit(&events).context("uinput emit")
+    }
+
+    fn send_text(
+        &mut self,
+        text: &str,
+        delay_ms: u64,
+        compose_non_bmp: bool,
+        newline_mode: NewlineMode,
+        compose_timing: ComposeTiming,
+    ) -> Result<()> {
+        let strokes =
+            resolve_uinput_text(&self.keymap_lookup, text, compose_non_bmp, newline_mode)?;
+        let mut emit = |code: u16, value: i32| self.send_key(code, value);
+        emit_uinput_strokes(&strokes, delay_ms, compose_timing, &mut emit)
     }
 }
 
@@ -757,14 +1025,25 @@ pub(crate) struct ComposeTiming {
     pub(crate) settle_ms: u64,
 }
 
-fn wayland_text_timeout(
+fn text_injection_timeout(
     text: &str,
+    backend: &str,
     compose_non_bmp: bool,
     timing: ComposeTiming,
+    keymap: &KeymapLookup,
 ) -> std::time::Duration {
+    // On uinput every non-keymap char (including BMP symbols) uses Ctrl+Shift+U
+    // compose; on Wayland synthetic text keymaps cover BMP, so only > U+FFFF composes.
     let compose_ms = text
         .chars()
-        .filter(|character| compose_non_bmp && *character as u32 > 0xffff)
+        .filter(|character| {
+            compose_non_bmp
+                && if backend == "uinput" {
+                    *character != '\n' && *character != '\t' && keymap.lookup(*character).is_none()
+                } else {
+                    *character as u32 > 0xffff
+                }
+        })
         .fold(0u64, |total, character| {
             let keys = format!("{:x}", character as u32).len() as u64 + 2;
             total.saturating_add(
@@ -775,10 +1054,28 @@ fn wayland_text_timeout(
     std::time::Duration::from_secs(2).saturating_add(std::time::Duration::from_millis(compose_ms))
 }
 
+#[cfg(test)]
+fn wayland_text_timeout(
+    text: &str,
+    compose_non_bmp: bool,
+    timing: ComposeTiming,
+) -> std::time::Duration {
+    text_injection_timeout(
+        text,
+        "wayland",
+        compose_non_bmp,
+        timing,
+        &KeymapLookup {
+            table: HashMap::new(),
+        },
+    )
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum WaylandTextStroke {
     Keymap(usize, u16),
     Unicode(char),
+    ShiftEnter,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -925,6 +1222,36 @@ impl WaylandKeyboard {
     fn send_keyboard_key(&self, code: u16, state: wl_keyboard::KeyState) {
         let elapsed = self.started.elapsed().as_millis() as u32;
         self.keyboard.key(elapsed, code as u32, state.into());
+    }
+
+    /// Emit Shift+Enter on `self.keyboard` rather than the modifier-free text
+    /// keymaps, with roundtrips before and after so events stay strictly ordered
+    /// across separate `zwp_virtual_keyboard_v1` objects.
+    fn send_shift_enter(&mut self) -> Result<()> {
+        if self.shift_mask == 0 {
+            anyhow::bail!("active keymap has no Shift modifier for shift_enter");
+        }
+        self.connection
+            .roundtrip()
+            .context("finish preceding Wayland input before Shift+Enter")?;
+        let result = (|| -> Result<()> {
+            self.set_modifiers(self.shift_mask);
+            self.send_keyboard_key(28, wl_keyboard::KeyState::Pressed);
+            self.send_keyboard_key(28, wl_keyboard::KeyState::Released);
+            self.set_modifiers(0);
+            self.connection
+                .roundtrip()
+                .context("dispatch Wayland Shift+Enter")?;
+            Ok(())
+        })();
+        self.set_modifiers(0);
+        let cleanup = self
+            .connection
+            .roundtrip()
+            .context("release Wayland Shift+Enter modifier")
+            .map(|_| ());
+        result?;
+        cleanup
     }
 
     fn send_unicode_compose(
@@ -1123,19 +1450,20 @@ impl KeyboardTransport for WaylandKeyboard {
         text: &str,
         delay_ms: u64,
         compose_non_bmp: bool,
+        newline_mode: NewlineMode,
         compose_timing: ComposeTiming,
     ) -> Result<()> {
         // Resolve the complete string before emitting anything. Runtime errors
         // are not retried by the caller because the target may have accepted a
         // prefix before reporting a later dispatch failure.
-        let sequence = resolve_wayland_text(&self.text_codes, text, compose_non_bmp)?;
+        let sequence = resolve_wayland_text(&self.text_codes, text, compose_non_bmp, newline_mode)?;
         let compose_sequences = sequence
             .iter()
             .filter_map(|stroke| match stroke {
                 WaylandTextStroke::Unicode(character) => {
                     Some(resolve_unicode_compose(&self.keymap_lookup, *character))
                 }
-                WaylandTextStroke::Keymap(_, _) => None,
+                WaylandTextStroke::Keymap(_, _) | WaylandTextStroke::ShiftEnter => None,
             })
             .collect::<Result<Vec<_>>>()?;
         let mut compose_sequences = compose_sequences.iter();
@@ -1159,6 +1487,9 @@ impl KeyboardTransport for WaylandKeyboard {
                         .next()
                         .context("missing pre-resolved Unicode compose sequence")?;
                     self.send_unicode_compose(compose, compose_timing)?;
+                }
+                WaylandTextStroke::ShiftEnter => {
+                    self.send_shift_enter()?;
                 }
             }
             if delay_ms > 0 {
@@ -1219,10 +1550,13 @@ fn resolve_wayland_text(
     text_codes: &HashMap<char, (usize, u16)>,
     text: &str,
     compose_non_bmp: bool,
+    newline_mode: NewlineMode,
 ) -> Result<Vec<WaylandTextStroke>> {
     text.chars()
         .map(|character| {
-            if compose_non_bmp && character as u32 > 0xffff {
+            if character == '\n' && newline_mode == NewlineMode::ShiftEnter {
+                Ok(WaylandTextStroke::ShiftEnter)
+            } else if compose_non_bmp && character as u32 > 0xffff {
                 Ok(WaylandTextStroke::Unicode(character))
             } else {
                 text_codes
@@ -1476,13 +1810,13 @@ fn injection_thread(
         InjectionBackend::Wayland => WaylandKeyboard::new(keymap, wayland_text_chars)
             .map(|value| (Box::new(value) as _, "wayland")),
         InjectionBackend::Uinput => {
-            UinputKeyboard::new().map(|value| (Box::new(value) as _, "uinput"))
+            UinputKeyboard::new(keymap).map(|value| (Box::new(value) as _, "uinput"))
         }
         InjectionBackend::Auto => match WaylandKeyboard::new(keymap, wayland_text_chars) {
             Ok(value) => Ok((Box::new(value) as _, "wayland")),
             Err(error) => {
                 tracing::warn!("Wayland injection unavailable ({error}); falling back to uinput");
-                UinputKeyboard::new().map(|value| (Box::new(value) as _, "uinput"))
+                UinputKeyboard::new(keymap).map(|value| (Box::new(value) as _, "uinput"))
             }
         },
     };
@@ -1525,6 +1859,7 @@ fn injection_thread(
             InjectionCmd::Text {
                 text,
                 compose_non_bmp,
+                newline_mode,
                 compose_timing,
                 done,
             } => {
@@ -1533,6 +1868,7 @@ fn injection_thread(
                         &text,
                         key_delay_ms(&delay_ms, &paced),
                         compose_non_bmp,
+                        newline_mode,
                         compose_timing,
                     )
                     .map_err(|error| error.to_string());
@@ -1915,7 +2251,7 @@ mod tests {
     fn wayland_text_is_fully_resolved_before_injection() {
         let codes = HashMap::from([('a', (0, 30)), ('b', (0, 48))]);
         assert_eq!(
-            resolve_wayland_text(&codes, "ab🦀", true).unwrap(),
+            resolve_wayland_text(&codes, "ab🦀", true, NewlineMode::Enter).unwrap(),
             [
                 WaylandTextStroke::Keymap(0, 30),
                 WaylandTextStroke::Keymap(0, 48),
@@ -1924,7 +2260,7 @@ mod tests {
         );
         let direct_codes = HashMap::from([('🦀', (1, 46))]);
         assert_eq!(
-            resolve_wayland_text(&direct_codes, "🦀", false).unwrap(),
+            resolve_wayland_text(&direct_codes, "🦀", false, NewlineMode::Enter).unwrap(),
             [WaylandTextStroke::Keymap(1, 46)]
         );
     }
@@ -2132,6 +2468,287 @@ mod tests {
             CursorMove::Line { up: 1, column: 3 }
         );
         assert_eq!(cursor_move("****", 2), CursorMove::Left(2));
+    }
+
+    #[test]
+    fn resolve_wayland_text_emits_shift_enter_when_requested() {
+        let codes = HashMap::from([
+            ('a', (0usize, 30u16)),
+            ('\n', (0usize, 28u16)),
+            ('b', (0usize, 48u16)),
+        ]);
+        assert_eq!(
+            resolve_wayland_text(&codes, "a\nb", false, NewlineMode::Enter).unwrap(),
+            [
+                WaylandTextStroke::Keymap(0, 30),
+                WaylandTextStroke::Keymap(0, 28),
+                WaylandTextStroke::Keymap(0, 48),
+            ]
+        );
+        assert_eq!(
+            resolve_wayland_text(&codes, "a\nb", false, NewlineMode::ShiftEnter).unwrap(),
+            [
+                WaylandTextStroke::Keymap(0, 30),
+                WaylandTextStroke::ShiftEnter,
+                WaylandTextStroke::Keymap(0, 48),
+            ]
+        );
+    }
+
+    fn test_compose_keymap() -> KeymapLookup {
+        KeymapLookup {
+            table: HashMap::from([
+                (
+                    'a',
+                    KeyInfo {
+                        evdev_code: 30,
+                        level: 0,
+                    },
+                ),
+                (
+                    'A',
+                    KeyInfo {
+                        evdev_code: 30,
+                        level: 1,
+                    },
+                ),
+                (
+                    'u',
+                    KeyInfo {
+                        evdev_code: 22,
+                        level: 0,
+                    },
+                ),
+                (
+                    '0',
+                    KeyInfo {
+                        evdev_code: 11,
+                        level: 0,
+                    },
+                ),
+                (
+                    '1',
+                    KeyInfo {
+                        evdev_code: 2,
+                        level: 0,
+                    },
+                ),
+                (
+                    '2',
+                    KeyInfo {
+                        evdev_code: 3,
+                        level: 0,
+                    },
+                ),
+                (
+                    '6',
+                    KeyInfo {
+                        evdev_code: 7,
+                        level: 0,
+                    },
+                ),
+                (
+                    '9',
+                    KeyInfo {
+                        evdev_code: 10,
+                        level: 0,
+                    },
+                ),
+                (
+                    'f',
+                    KeyInfo {
+                        evdev_code: 33,
+                        level: 0,
+                    },
+                ),
+            ]),
+        }
+    }
+
+    #[test]
+    fn resolve_uinput_text_handles_keys_newlines_and_unicode_compose() {
+        let keymap = test_compose_keymap();
+        let strokes =
+            resolve_uinput_text(&keymap, "aA\t\n→😁", true, NewlineMode::ShiftEnter).unwrap();
+        assert_eq!(
+            strokes[0..4],
+            [
+                UinputStroke::Key {
+                    code: 30,
+                    shift: false,
+                    altgr: false,
+                },
+                UinputStroke::Key {
+                    code: 30,
+                    shift: true,
+                    altgr: false,
+                },
+                UinputStroke::Tab,
+                UinputStroke::ShiftEnter,
+            ]
+        );
+        assert_eq!(
+            strokes[4],
+            UinputStroke::Compose(resolve_unicode_compose(&keymap, '→').unwrap())
+        );
+        assert_eq!(
+            strokes[5],
+            UinputStroke::Compose(resolve_unicode_compose(&keymap, '😁').unwrap())
+        );
+        assert_eq!(
+            resolve_uinput_text(&keymap, "\n", false, NewlineMode::Enter).unwrap(),
+            [UinputStroke::Enter]
+        );
+        assert!(resolve_uinput_text(&keymap, "a😁", false, NewlineMode::Enter).is_err());
+    }
+
+    #[test]
+    fn uinput_text_timeout_scales_for_all_non_keymap_unicode() {
+        let keymap = test_compose_keymap();
+        let timing = ComposeTiming {
+            delay_ms: 5,
+            settle_ms: 10,
+        };
+        assert_eq!(
+            text_injection_timeout("aA\n\t", "uinput", true, timing, &keymap),
+            std::time::Duration::from_millis(2_000)
+        );
+        assert!(
+            text_injection_timeout("→😁", "uinput", true, timing, &keymap)
+                > text_injection_timeout("→😁", "wayland", true, timing, &keymap)
+        );
+    }
+
+    #[test]
+    fn emit_uinput_strokes_produces_expected_evdev_sequences() {
+        let keymap = test_compose_keymap();
+        let strokes = vec![
+            UinputStroke::Key {
+                code: 30,
+                shift: false,
+                altgr: false,
+            },
+            UinputStroke::Key {
+                code: 30,
+                shift: true,
+                altgr: false,
+            },
+            UinputStroke::Key {
+                code: 30,
+                shift: false,
+                altgr: true,
+            },
+            UinputStroke::Key {
+                code: 30,
+                shift: true,
+                altgr: true,
+            },
+            UinputStroke::Enter,
+            UinputStroke::ShiftEnter,
+            UinputStroke::Tab,
+            UinputStroke::Compose(resolve_unicode_compose(&keymap, '→').unwrap()),
+        ];
+        let mut events = Vec::new();
+        emit_uinput_strokes(
+            &strokes,
+            0,
+            ComposeTiming {
+                delay_ms: 0,
+                settle_ms: 0,
+            },
+            &mut |code, value| {
+                events.push((code, value));
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        let expected_prefix = [
+            // plain 'a'
+            (30, 1),
+            (30, 0),
+            // Shift+'a'
+            (42, 1),
+            (30, 1),
+            (30, 0),
+            (42, 0),
+            // AltGr+'a'
+            (100, 1),
+            (30, 1),
+            (30, 0),
+            (100, 0),
+            // Shift+AltGr+'a'
+            (42, 1),
+            (100, 1),
+            (30, 1),
+            (30, 0),
+            (100, 0),
+            (42, 0),
+            // Enter, Shift+Enter, Tab
+            (28, 1),
+            (28, 0),
+            (42, 1),
+            (28, 1),
+            (28, 0),
+            (42, 0),
+            (15, 1),
+            (15, 0),
+            // Ctrl+Shift+U (start of '→' U+2192)
+            (29, 1),
+            (42, 1),
+            (22, 1),
+            (22, 0),
+            (42, 0),
+            (29, 0),
+        ];
+        assert_eq!(&events[..expected_prefix.len()], &expected_prefix);
+        assert_eq!(&events[events.len() - 2..], &[(28, 1), (28, 0)]);
+    }
+
+    #[test]
+    fn emit_uinput_strokes_releases_held_modifiers_on_error() {
+        let cases = [
+            (
+                UinputStroke::Key {
+                    code: 30,
+                    shift: true,
+                    altgr: true,
+                },
+                30,
+                vec![(42, 1), (100, 1), (100, 0), (42, 0)],
+            ),
+            (UinputStroke::ShiftEnter, 28, vec![(42, 1), (42, 0)]),
+            (
+                UinputStroke::Compose(vec![ComposeKey {
+                    code: 22,
+                    control: true,
+                    shift: true,
+                    altgr: true,
+                }]),
+                22,
+                vec![(29, 1), (42, 1), (100, 1), (100, 0), (42, 0), (29, 0)],
+            ),
+        ];
+        for (stroke, fail_code, expected) in cases {
+            let mut events = Vec::new();
+            let result = emit_uinput_strokes(
+                &[stroke],
+                0,
+                ComposeTiming {
+                    delay_ms: 0,
+                    settle_ms: 0,
+                },
+                &mut |code, value| {
+                    if code == fail_code && value == 1 {
+                        anyhow::bail!("simulated uinput error");
+                    }
+                    events.push((code, value));
+                    Ok(())
+                },
+            );
+            assert!(result.is_err());
+            assert_eq!(events, expected);
+        }
     }
 }
 

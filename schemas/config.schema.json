@@ -107,6 +107,14 @@
       "type": "boolean",
       "default": true
     },
+    "newline_mode": {
+      "enum": [
+        "enter",
+        "shift_enter"
+      ],
+      "default": "enter",
+      "description": "How newline characters in replacements are emitted: enter or shift_enter."
+    },
     "snippet_groups": {
       "type": "array",
       "items": {
@@ -384,6 +392,19 @@
               "type": "integer",
               "minimum": 0,
               "maximum": 100
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "newline_mode": {
+          "anyOf": [
+            {
+              "enum": [
+                "enter",
+                "shift_enter"
+              ]
             },
             {
               "type": "null"

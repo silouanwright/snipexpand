@@ -1,0 +1,4 @@
+# Allow the active local desktop session to write to /dev/uinput for SnipExpand's
+# fallback keyboard when the compositor does not support virtual-keyboard-v1
+# (for example GNOME or KDE Plasma). No input-group membership needed.
+KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"

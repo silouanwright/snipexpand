@@ -597,65 +597,165 @@ struct DoctorReport {
     checks: Vec<DoctorCheck>,
 }
 
-fn doctor(json: bool) {
-    let config_result = config::Config::load_default();
-    let daemon_result = daemon_status();
+struct DoctorEnvironment {
+    wayland_session: bool,
+    wayland_virtual_keyboard: bool,
+    keyboard_access: anyhow::Result<usize>,
+    uinput_writable: bool,
+    wtype_installed: bool,
+    config_error: Option<String>,
+    daemon_error: Option<String>,
+    fcitx5_bridge_installed: bool,
+    fcitx5_bridge_loaded: bool,
+}
+
+fn build_doctor_report(env: DoctorEnvironment) -> DoctorReport {
+    let mut virtual_keyboard_check = doctor_optional_check(
+        "wayland_virtual_keyboard",
+        "Wayland virtual keyboard",
+        env.wayland_virtual_keyboard,
+        Some(
+            "Compositor does not support virtual-keyboard-v1; SnipExpand uses /dev/uinput instead"
+                .to_string(),
+        ),
+        "Ensure /dev/uinput is writable (run snipexpand install --keyboard-access)",
+    );
+    if !env.wayland_session {
+        virtual_keyboard_check.detail = None;
+        virtual_keyboard_check.fix = None;
+    }
+
+    // Only treat /dev/uinput as required when virtual-keyboard-v1 is unavailable
+    // (GNOME, KDE Plasma); otherwise Wayland handles injection without it.
+    let uinput_check = if env.wayland_virtual_keyboard {
+        doctor_optional_check(
+            "uinput_writable",
+            "/dev/uinput writable",
+            env.uinput_writable,
+            Some("Optional while Wayland virtual-keyboard-v1 is available".to_string()),
+            "Run snipexpand install --keyboard-access if you also need the /dev/uinput fallback",
+        )
+    } else {
+        doctor_check(
+            "uinput_writable",
+            "/dev/uinput writable",
+            env.uinput_writable,
+            Some(
+                "Required because this compositor does not support virtual-keyboard-v1".to_string(),
+            ),
+            "Run snipexpand install --keyboard-access from your local desktop session (or grant write access to /dev/uinput)",
+        )
+    };
+
+    // wtype relies on virtual-keyboard-v1, so never report it green on GNOME/KDE
+    // even when the wtype binary is installed. Without an active Wayland session,
+    // compositor capability is unknown, so just report whether wtype is installed.
+    let wtype_check = if !env.wayland_session {
+        doctor_optional_check(
+            "wtype",
+            "wtype Unicode fallback",
+            env.wtype_installed,
+            Some(
+                "Wayland session not active; compositor support will be checked inside Wayland"
+                    .to_string(),
+            ),
+            "Install wtype if your compositor supports virtual-keyboard-v1",
+        )
+    } else if env.wayland_virtual_keyboard {
+        doctor_check(
+            "wtype",
+            "wtype Unicode fallback",
+            env.wtype_installed,
+            None,
+            "Install wtype",
+        )
+    } else {
+        doctor_optional_check(
+            "wtype",
+            "wtype Unicode fallback",
+            false,
+            Some(
+                "Compositor does not support virtual-keyboard-v1; wtype cannot inject text here (Unicode uses Fcitx5 or uinput compose)"
+                    .to_string(),
+            ),
+            "Install Fcitx5 or use applications that support Ctrl+Shift+U Unicode compose",
+        )
+    };
+
     let checks = vec![
         doctor_check(
             "wayland_session",
             "Wayland session",
-            std::env::var_os("WAYLAND_DISPLAY").is_some(),
+            env.wayland_session,
             None,
             "Log in to a Wayland session",
         ),
-        keyboard_access_check(keyboard::accessible_keyboard_count()),
-        doctor_check(
-            "uinput_writable",
-            "/dev/uinput writable",
-            can_open_uinput(),
-            None,
-            "Grant your user write access to /dev/uinput",
-        ),
-        doctor_check(
-            "wtype",
-            "wtype Unicode fallback",
-            command_exists("wtype"),
-            None,
-            "Install wtype",
-        ),
+        virtual_keyboard_check,
+        keyboard_access_check(env.keyboard_access),
+        uinput_check,
+        wtype_check,
         doctor_check(
             "configuration",
             "configuration",
-            config_result.is_ok(),
-            config_result.err().map(|error| error.to_string()),
+            env.config_error.is_none(),
+            env.config_error,
             "Run snipexpand check and correct the reported configuration error",
         ),
         doctor_check(
             "daemon",
             "daemon",
-            daemon_result.is_ok(),
-            daemon_result.err().map(|error| error.to_string()),
+            env.daemon_error.is_none(),
+            env.daemon_error,
             "Run snipexpand install or restart the snipexpand user service",
         ),
         doctor_optional_check(
             "fcitx5_bridge_installed",
             "Fcitx5 flash-free Unicode bridge installed",
-            fcitx5::addon_installed(),
+            env.fcitx5_bridge_installed,
             None,
             "Run snipexpand install to add the optional Chromium/Electron bridge",
         ),
         doctor_optional_check(
             "fcitx5_bridge_loaded",
             "Fcitx5 flash-free Unicode bridge loaded",
-            fcitx5::bridge_is_loaded(),
+            env.fcitx5_bridge_loaded,
             None,
             "Run snipexpand install; if Fcitx5 cannot refresh the addon, start a new session",
         ),
     ];
-    let report = DoctorReport {
+    DoctorReport {
         ok: checks.iter().all(|check| check.ok || check.optional),
         checks,
-    };
+    }
+}
+
+fn format_daemon_error(error: &anyhow::Error) -> String {
+    if error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+    {
+        return "Daemon is not running (IPC socket not found)".to_string();
+    }
+    error.to_string()
+}
+
+fn doctor(json: bool) {
+    let wayland_session = std::env::var_os("WAYLAND_DISPLAY").is_some();
+    let wayland_virtual_keyboard =
+        wayland_session && injector::compositor_supports_virtual_keyboard();
+    let config_result = config::Config::load_default();
+    let daemon_result = daemon_status();
+    let report = build_doctor_report(DoctorEnvironment {
+        wayland_session,
+        wayland_virtual_keyboard,
+        keyboard_access: keyboard::accessible_keyboard_count(),
+        uinput_writable: can_open_uinput(),
+        wtype_installed: command_exists("wtype"),
+        config_error: config_result.err().map(|error| error.to_string()),
+        daemon_error: daemon_result.err().map(|error| format_daemon_error(&error)),
+        fcitx5_bridge_installed: fcitx5::addon_installed(),
+        fcitx5_bridge_loaded: fcitx5::bridge_is_loaded(),
+    });
 
     if json {
         println!(
@@ -831,17 +931,101 @@ fn install_service() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn service_failed() -> bool {
+    std::process::Command::new("systemctl")
+        .args(["--user", "is-active", "snipexpand.service"])
+        .output()
+        .is_ok_and(|output| String::from_utf8_lossy(&output.stdout).trim() == "failed")
+}
+
+fn recent_daemon_journal() -> Option<String> {
+    let output = std::process::Command::new("journalctl")
+        .args([
+            "--user",
+            "-u",
+            "snipexpand.service",
+            "-n",
+            "15",
+            "--no-pager",
+            "-o",
+            "cat",
+        ])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (!text.is_empty()).then_some(text)
+}
+
+fn format_daemon_startup_error(
+    connect_error: &anyhow::Error,
+    journal: Option<&str>,
+    virtual_keyboard: bool,
+    uinput_writable: bool,
+) -> String {
+    let mut lines = vec!["service started, but the daemon did not become ready".to_string()];
+    if !virtual_keyboard && !uinput_writable {
+        lines.push(
+            "This Wayland compositor does not support virtual-keyboard-v1 and /dev/uinput is not writable. Run `snipexpand install --keyboard-access` from your local desktop session."
+                .to_string(),
+        );
+    }
+    if let Some(journal) = journal {
+        if let Some(error_line) = journal
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|line| {
+                !line.is_empty()
+                    && (line.contains("Error")
+                        || line.contains("ERROR")
+                        || line.contains("Failed")
+                        || line.contains("failed"))
+            })
+            .or_else(|| {
+                journal
+                    .lines()
+                    .rev()
+                    .map(str::trim)
+                    .find(|line| !line.is_empty())
+            })
+        {
+            lines.push(format!("Daemon log: {error_line}"));
+        }
+    } else {
+        lines.push(format!(
+            "Status check: {}",
+            format_daemon_error(connect_error)
+        ));
+    }
+    lines.push("Inspect full logs with: journalctl --user -u snipexpand.service -n 30".to_string());
+    lines.join("\n")
+}
+
 fn wait_for_daemon() -> anyhow::Result<()> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
     loop {
         match daemon_status() {
             Ok(_) => return Ok(()),
-            Err(error) if std::time::Instant::now() < deadline => {
+            // Stop polling immediately when systemd marks the unit failed and pull
+            // journalctl output so raw socket ENOENT never hides /dev/uinput errors.
+            Err(error) if std::time::Instant::now() < deadline && !service_failed() => {
                 std::thread::sleep(std::time::Duration::from_millis(50));
                 drop(error);
             }
             Err(error) => {
-                return Err(error.context("service started, but the daemon did not become ready"));
+                let virtual_keyboard = std::env::var_os("WAYLAND_DISPLAY").is_some()
+                    && injector::compositor_supports_virtual_keyboard();
+                let uinput_writable = can_open_uinput();
+                let journal = recent_daemon_journal();
+                anyhow::bail!(
+                    "{}",
+                    format_daemon_startup_error(
+                        &error,
+                        journal.as_deref(),
+                        virtual_keyboard,
+                        uinput_writable,
+                    )
+                );
             }
         }
     }
@@ -1023,6 +1207,7 @@ mod tests {
             right_word: false,
             propagate_case: false,
             uppercase_style: config::UppercaseStyle::Uppercase,
+            newline_mode: None,
             source,
         };
         let config = config::Config {
@@ -1037,5 +1222,86 @@ mod tests {
         assert_eq!(entries[0].search_terms, ["example"]);
         assert!(entries[0].editable);
         assert!(!entries[1].editable);
+    }
+
+    #[test]
+    fn doctor_report_adapts_to_compositor_capabilities() {
+        fn check<'a>(report: &'a DoctorReport, id: &str) -> &'a DoctorCheck {
+            report.checks.iter().find(|c| c.id == id).unwrap()
+        }
+
+        // wlroots / Hyprland: virtual-keyboard-v1 available, /dev/uinput optional.
+        let hyprland = build_doctor_report(DoctorEnvironment {
+            wayland_session: true,
+            wayland_virtual_keyboard: true,
+            keyboard_access: Ok(1),
+            uinput_writable: false,
+            wtype_installed: true,
+            config_error: None,
+            daemon_error: None,
+            fcitx5_bridge_installed: false,
+            fcitx5_bridge_loaded: false,
+        });
+        assert!(hyprland.ok);
+        assert!(check(&hyprland, "uinput_writable").optional);
+        assert!(!check(&hyprland, "wtype").optional);
+
+        // Fedora / GNOME missing /dev/uinput access and daemon not running.
+        let gnome = build_doctor_report(DoctorEnvironment {
+            wayland_session: true,
+            wayland_virtual_keyboard: false,
+            keyboard_access: Ok(1),
+            uinput_writable: false,
+            wtype_installed: false,
+            config_error: None,
+            daemon_error: Some(format_daemon_error(&anyhow::Error::from(
+                std::io::Error::from(std::io::ErrorKind::NotFound),
+            ))),
+            fcitx5_bridge_installed: false,
+            fcitx5_bridge_loaded: false,
+        });
+        assert!(!gnome.ok);
+        assert!(!check(&gnome, "uinput_writable").optional);
+        assert!(check(&gnome, "uinput_writable")
+            .fix
+            .unwrap()
+            .contains("--keyboard-access"));
+        assert!(check(&gnome, "wtype").optional);
+        assert!(!check(&gnome, "wtype").ok);
+        assert_eq!(
+            check(&gnome, "daemon").detail.as_deref(),
+            Some("Daemon is not running (IPC socket not found)")
+        );
+
+        // KDE Plasma with /dev/uinput ready and wtype installed: wtype is still honestly optional/unusable.
+        let kde = build_doctor_report(DoctorEnvironment {
+            wayland_session: true,
+            wayland_virtual_keyboard: false,
+            keyboard_access: Ok(1),
+            uinput_writable: true,
+            wtype_installed: true,
+            config_error: None,
+            daemon_error: None,
+            fcitx5_bridge_installed: false,
+            fcitx5_bridge_loaded: false,
+        });
+        assert!(kde.ok);
+        assert!(check(&kde, "wtype").optional);
+        assert!(!check(&kde, "wtype").ok);
+    }
+
+    #[test]
+    fn startup_error_explains_missing_uinput_and_journal_failure() {
+        let connect_error = anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::NotFound));
+        let msg = format_daemon_startup_error(
+            &connect_error,
+            Some("starting daemon\nError: Failed to open /dev/uinput"),
+            false,
+            false,
+        );
+        assert!(msg.contains("virtual-keyboard-v1"));
+        assert!(msg.contains("snipexpand install --keyboard-access"));
+        assert!(msg.contains("Failed to open /dev/uinput"));
+        assert!(msg.contains("journalctl --user -u snipexpand.service"));
     }
 }

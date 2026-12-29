@@ -108,8 +108,13 @@ rule manually. This also works with older SnipExpand releases that do not have
 sudo tee /etc/udev/rules.d/71-snipexpand-keyboard.rules >/dev/null <<'EOF'
 SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_KEYBOARD}=="1", TAG+="uaccess"
 EOF
+# Also needed on compositors without virtual-keyboard-v1 (GNOME, KDE Plasma):
+sudo tee /etc/udev/rules.d/71-snipexpand-uinput.rules >/dev/null <<'EOF'
+KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"
+EOF
 sudo udevadm control --reload-rules
 sudo udevadm trigger --action=change --subsystem-match=input --property-match=ID_INPUT_KEYBOARD=1 --settle
+sudo udevadm trigger --action=change --subsystem-match=misc --sysname-match=uinput --settle
 systemctl --user restart snipexpand
 ```
 
