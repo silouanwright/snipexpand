@@ -1796,6 +1796,7 @@ fn key_delay_ms(delay_ms: &AtomicU64, paced: &AtomicBool) -> u64 {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn injection_thread(
     cmd_rx: mpsc::Receiver<InjectionCmd>,
     delay_ms: Arc<AtomicU64>,

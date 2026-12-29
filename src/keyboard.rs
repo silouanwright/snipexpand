@@ -196,10 +196,8 @@ impl KeyHold {
             (1, false) => {
                 device.outside.insert(code);
             }
-            (0, _) => {
-                if !device.captured.remove(&code) {
-                    device.outside.remove(&code);
-                }
+            (0, _) if !device.captured.remove(&code) => {
+                device.outside.remove(&code);
             }
             _ => {}
         }
